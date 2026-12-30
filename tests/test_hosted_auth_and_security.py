@@ -309,3 +309,30 @@ def test_hosted_rs256_jwks_leeway_csp_quota_and_isolation(tmp_path: Path) -> Non
         assert sha256_user_digest("user_alpha_secret_id").encode("utf-8") in usage_bytes
     finally:
         app.state.service.close()
+
+
+def test_m2_container_fly_and_ci_configs() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    fly_toml = (repo_root / "fly.toml").read_text(encoding="utf-8")
+    ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    assert "FROM node:24-slim AS web-builder" in dockerfile
+    assert "FROM python:3.12-slim AS runtime" in dockerfile
+    assert "uv sync --frozen --no-dev --no-install-project" in dockerfile
+    assert "USER chronomirror" in dockerfile
+    assert "CHRONOMIRROR_OPS_DATA_DIR=/data" in dockerfile
+    assert "/health" in dockerfile
+
+    assert 'app = "chronomirror-ops"' in fly_toml
+    assert 'primary_region = "iad"' in fly_toml
+    assert 'source = "chronomirror_ops_data"' in fly_toml
+    assert 'destination = "/data"' in fly_toml
+    assert 'CHRONOMIRROR_PUBLIC_ORIGIN = "https://ops.chronomirror.com"' in fly_toml
+
+    assert "uv run pytest -q" in ci_yml
+    assert "npx tsc --noEmit" in ci_yml
+    assert "npm run build" in ci_yml
+    assert "docker build" in ci_yml
+    assert "/api/usage" in ci_yml
+    assert 'test "${UNAUTH_CODE}" = "401"' in ci_yml

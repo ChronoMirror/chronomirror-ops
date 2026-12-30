@@ -87,22 +87,41 @@ a {
 
 .brand-block {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 11px;
   min-width: 0;
 }
 
 .brand-logo {
   display: block;
+  width: 38px;
   height: 38px;
-  width: auto;
-  max-width: 100%;
+  border-radius: 9px;
+  object-fit: contain;
   flex-shrink: 0;
 }
 
+.brand-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.brand-title {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-serif);
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  color: var(--ink-primary);
+}
+
 .brand-subtitle {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--ink-muted);
 }
@@ -779,7 +798,12 @@ a {
   }
 
   .brand-logo {
-    height: 32px;
+    width: 34px;
+    height: 34px;
+  }
+
+  .brand-title {
+    font-size: 19px;
   }
 
   .tab-btn {

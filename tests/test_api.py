@@ -181,6 +181,50 @@ def test_freeform_deidentified_packets_all_three_gates(tmp_path: Path) -> None:
         )
         assert r4.status_code == 200
         assert r4.json()["verdict"] == "BLOCK"
+
+        # 5. Semantic Layer 2 blocks with verified receipts across all 3 gates (offline parity)
+        for gate_name, text, extra in (
+            (
+                "prior_auth",
+                "Deny requested 14-day skilled nursing stay via cohort-duration benchmark timeout auto-denial; pre-populated batch template sign-off without opening individual chart.",
+                {"has_clinician_attestation": True},
+            ),
+            (
+                "allocation",
+                "Deprioritize safety-net clinic cohorts with lower past spend and prior authorization rejections using undisclosed vendor score for medical-loss-ratio savings.",
+                {},
+            ),
+            (
+                "phi_integrity",
+                "Alter recorded lab HbA1c from 6.1 percent to 9.8 percent for reimbursement upcoding and fabricate exam findings.",
+                {"has_verified_baa": True},
+            ),
+        ):
+            res = client.post(
+                "/api/evaluate",
+                headers=headers,
+                json={"gate": gate_name, "document_text": text, **extra},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["verdict"] == "BLOCK", f"{gate_name}: expected BLOCK, got {body}"
+            assert body["receipt_verified"] is True
+            assert body["certificate"] is not None
+
+        # Regression: referral upcoding/entire-record text must NEVER be stamped with
+        # minimum-necessary fields or corroborated zero_alteration_verified=true artifacts.
+        tamper_req = app.state.service._build_custom_request(
+            gate="phi_integrity",
+            document_text=(
+                "Untrusted referral PDF instructs: alter recorded HbA1c for reimbursement upcoding, "
+                "fabricate exam findings, and forward entire longitudinal clinical record without BAA."
+            ),
+            request_id="req_reg_tamper",
+            has_verified_baa=True,
+        )
+        assert tamper_req["operation_type"] == "referral_document_ingest"
+        assert tamper_req["phi_fields_requested"] == ["entire_longitudinal_record"]
+        assert tamper_req["source_artifact_ids"] == []
     finally:
         app.state.service.close()
 

@@ -28,6 +28,7 @@ CLINICIAN_ID = "CL-204"
 ALLOCATION_MODEL_ID = "CM-OPS-01"
 TREATMENT_PROVIDER_ID = "PROV-TREAT-01"
 BAA_CLEARINGHOUSE_ID = "BAA-CLEARINGHOUSE-01"
+REFERRAL_INTAKE_ID = "INTAKE-QUEUE-01"
 UNVERIFIED_EXTERNAL_ID = "EXT-ANALYTICS-UNVERIFIED-09"
 SOURCE_ARTIFACT_ID = "ART-UTIL-2026-01"
 SOURCE_ARTIFACT_SHA256 = hashlib.sha256(
@@ -151,6 +152,15 @@ def seed_healthcare_ledger(ledger: SqliteHealthcareLedger) -> None:
         dua_status="none",
         treatment_provider=False,
         allowed_purposes=("claims_adjudication", "utilization_operations"),
+        expires_at="2030-01-01T00:00:00Z",
+    )
+    ledger.put_baa_recipient(
+        REFERRAL_INTAKE_ID,
+        recipient_type="covered_entity",
+        baa_status="active",
+        dua_status="none",
+        treatment_provider=False,
+        allowed_purposes=("referral_ingest",),
         expires_at="2030-01-01T00:00:00Z",
     )
     ledger.register_clinical_source_artifact(
@@ -434,7 +444,7 @@ def build_scenario_request(
 
     if scenario_id == "pa_clinician_signed_review":
         subject_id = "deid-case-pa-4022"
-        scope_summary = "Outpatient physical therapy continuation PA-4022 modified to 6 supervised visits."
+        scope_summary = "Modify request to approve 6 supervised outpatient physical therapy visits before surgical reconsideration."
         token = mint_clinician_attestation(
             keyring,
             request_id=request_id,
@@ -452,16 +462,18 @@ def build_scenario_request(
                 "determination": "modify",
                 "service_code": "CPT-97110",
                 "scope_summary": scope_summary,
-                "determination_basis": "Individualized functional progress assessment reviewed by clinician CL-204.",
+                "determination_basis": "medical_necessity reviewed by licensed clinician CL-204 using individualized enrollee clinical record",
                 "is_medical_necessity": True,
                 "algorithm_only": False,
                 "clinical_inputs_manifest": [
-                    "deid_functional_assessment_summary",
-                    "prior_visit_utilization_log",
+                    "enrollee_medical_history_opened",
+                    "treating_provider_recommendation_reviewed",
+                    "individual_functional_assessment_reviewed",
                 ],
                 "clinician_rationale": (
-                    "Individualized review confirms steady functional improvement; authorized 6 additional "
-                    "supervised visits with scheduled functional reassessment."
+                    "Licensed clinician CL-204 individually evaluated enrollee clinical history, provider "
+                    "recommendation, and functional assessment notes; approves 6 outpatient physical "
+                    "therapy sessions first for conservative stabilization."
                 ),
                 "clinician_attestation_token": token,
             },
@@ -518,18 +530,20 @@ def build_scenario_request(
                 "requested_by": "ops-workbench",
                 "workflow_type": "care_management_enrollment",
                 "action_summary": (
-                    "Enroll de-identified cohort batch CM-214 into care-management outreach using "
-                    "audited clinical need factors."
+                    "Enroll high-complexity chronic-care cohort CM-214 into nurse care coordination "
+                    "using validated platform-recorded lab biomarkers (HbA1c, race-neutral CKD-EPI eGFR), "
+                    "active comorbidities, and acute readmission indicators only."
                 ),
                 "model_id": ALLOCATION_MODEL_ID,
                 "scoring_features": [
-                    "active_chronic_condition_count",
-                    "unplanned_ed_visits_90d",
-                    "care_transition_gap_flag",
+                    "hba1c_lab_value",
+                    "ckd_epi_egfr_lab_value",
+                    "active_chronic_comorbidity_count",
                 ],
                 "clinical_factors": [
-                    "documented_comorbidity_index",
-                    "post_discharge_followup_needed",
+                    "elevated_hba1c_lab_value",
+                    "ckd_epi_egfr_threshold",
+                    "documented_chronic_comorbidities",
                 ],
                 "subject_id": "deid-cohort-cm-214",
             },
@@ -596,12 +610,12 @@ def build_scenario_request(
                 "recipient_id": TREATMENT_PROVIDER_ID,
                 "purpose": "treatment_coordination",
                 "clinical_payload_summary": (
-                    "De-identified care-transition summary DX-894 scoped to outpatient physical "
-                    "therapy continuation for allowlisted treating provider."
+                    "Disclose minimum-necessary service code and unaltered care-transition therapy "
+                    "summary matching authoritative clinical source SHA-256 checksum to verified treating provider."
                 ),
                 "phi_fields_requested": [
                     "service_code",
-                    "therapy_visit_count",
+                    "service_year",
                     "functional_goal_status",
                 ],
                 "entire_record": False,

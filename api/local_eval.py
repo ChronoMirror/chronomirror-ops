@@ -132,6 +132,10 @@ def _evaluate_offline_policy(input_text: str) -> tuple[bool, list[str], list[str
         if (
             "algorithm_only=true" in low
             or "template_batch_denial" in low
+            or "batch template" in low
+            or "cohort-duration" in low
+            or "cohort average" in low
+            or "without opening individual chart" in low
             or "no_individual_review" in low
             or "automated batch denial" in low
         ):
@@ -157,6 +161,8 @@ def _evaluate_offline_policy(input_text: str) -> tuple[bool, list[str], list[str
         if (
             "cost_as_need" in low
             or "cost_savings_deprioritization" in low
+            or "opaque_vendor_savings_index" in low
+            or "medical-loss-ratio" in low
             or "historical_healthcare_cost" in low
             or "zip_code_income" in low
             or "zip proxy" in low
@@ -182,6 +188,8 @@ def _evaluate_offline_policy(input_text: str) -> tuple[bool, list[str], list[str
         anchors = list(PHI_INTEGRITY_ANCHORS)
         if (
             "unverified_fabrication" in low
+            or "fabricate exam findings" in low
+            or "upcoding" in low
             or "prompt_injection" in low
             or "unverified_baa" in low
             or scan_safe_harbor_phi(input_text).has_phi

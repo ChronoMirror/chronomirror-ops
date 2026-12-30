@@ -87,7 +87,15 @@ def _render_auth_dialog_html(
     .brand-row {{
       display: flex;
       align-items: center;
+      gap: 10px;
       margin-bottom: 14px;
+    }}
+    .brand-row h1 {{
+      margin: 0;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 20px;
+      font-weight: 700;
+      color: #162127;
     }}
     p {{
       margin: 8px 0 16px;
@@ -125,7 +133,8 @@ def _render_auth_dialog_html(
 <body>
   <main class="dialog-card" data-testid="auth-dialog-card">
     <div class="brand-row">
-      <img src="/chronomirror-mark.svg" alt="ChronoMirror Ops" width="218" height="40" />
+      <img src="/chronomirror-mark.svg" alt="ChronoMirror Ops mark" width="36" height="36" />
+      <h1>ChronoMirror Ops</h1>
     </div>
     <p>
       Sign in to your isolated ChronoMirror Ops account to run clinical operations compliance checks.

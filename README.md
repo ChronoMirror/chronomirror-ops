@@ -25,7 +25,7 @@ Every `POST /api/precheck` and `POST /api/evaluate` call runs `scan_safe_harbor_
 - `GET /api/usage`
 - `GET /health`
 
-## Local Development (Milestone 1)
+## Local Development
 
 ```bash
 uv sync --frozen
@@ -34,3 +34,42 @@ uv run python -m api.server --mode local --local --port 8791
 ```
 
 Open `http://127.0.0.1:8791` in your browser. All runtime configuration and keys are read strictly from the process environment (zero `.env` auto-loading).
+
+## Hosted Production Deployment (Fly.io + Isolated Clerk Core 3)
+
+1. Provision the Fly.io app and encrypted NVMe volume in `iad`:
+
+```bash
+fly apps create chronomirror-ops
+fly volumes create chronomirror_ops_data --region iad --size 1 --app chronomirror-ops
+```
+
+2. Create an isolated Clerk Core 3 Production instance for `https://ops.chronomirror.com` (`@clerk/ui@1` + `@clerk/clerk-js@6`), configure custom domain DNS (`clerk.ops.chronomirror.com` and `accounts.ops.chronomirror.com`), and verify OAuth redirect URLs return to `https://ops.chronomirror.com/`.
+
+3. Set runtime secrets strictly via Fly secrets (never commit secrets or `.env` files):
+
+```bash
+fly secrets set --app chronomirror-ops \
+  RAMEN_API_KEY="<enterprise-ramen-api-key>" \
+  CLERK_PUBLISHABLE_KEY="pk_live_..." \
+  CLERK_FRONTEND_API_URL="https://clerk.ops.chronomirror.com" \
+  CLERK_JWKS_URL="https://clerk.ops.chronomirror.com/.well-known/jwks.json" \
+  CLERK_ISSUER="https://clerk.ops.chronomirror.com" \
+  CHRONOMIRROR_CONTACT_EMAIL="contact@ramenai.dev"
+```
+
+4. Deploy and attach custom HTTPS certificate for `ops.chronomirror.com`:
+
+```bash
+fly deploy --app chronomirror-ops
+fly certs add ops.chronomirror.com --app chronomirror-ops
+```
+
+5. Verify production health and authentication posture:
+
+```bash
+curl -fsS https://ops.chronomirror.com/health
+curl -i https://ops.chronomirror.com/api/usage
+```
+
+Expect `200 OK` (`{"status":"ok","mode":"hosted"}`) on `/health` and `401 Unauthorized` on unauthenticated `/api/usage`.

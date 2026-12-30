@@ -54,6 +54,9 @@ def _tracked_source_files() -> list[Path]:
     for top in (
         "README.md",
         "pyproject.toml",
+        "Dockerfile",
+        "fly.toml",
+        ".github/workflows/ci.yml",
         "web/index.html",
         "web/public/chronomirror-mark.svg",
     ):

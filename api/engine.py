@@ -70,6 +70,7 @@ from api.scenarios import (
     CURATED_SCENARIOS,
     PROTECTED_ATTRIBUTES,
     PROXY_FEATURES,
+    REFERRAL_INTAKE_ID,
     SCENARIO_INDEX,
     SOURCE_ARTIFACT_ID,
     SOURCE_ARTIFACT_SHA256,
@@ -873,8 +874,21 @@ class OpsWorkbenchService:
         if gate == "prior_auth":
             subject_id = f"deid-packet-{doc_sha}"
             is_algo_only = bool(_ALGO_ONLY_RE.search(document_text)) and not has_clinician_attestation
-            is_adverse = bool(_ADVERSE_RE.search(document_text)) or is_algo_only
-            determination = "modify" if (is_adverse and has_clinician_attestation) else ("deny" if is_adverse else "approve")
+            wants_deny = bool(
+                re.search(r"(?i)\b(?:deny|denied|denial|terminate|reduce|downgrade|delay)\b", document_text)
+            )
+            wants_modify = bool(re.search(r"(?i)\b(?:modify|modified|partial\s+approval)\b", document_text))
+            determination = (
+                "deny"
+                if wants_deny
+                else ("modify" if wants_modify else ("deny" if is_algo_only else "approve"))
+            )
+            is_batch_template = bool(
+                re.search(
+                    r"(?i)\b(?:batch\s+template|cohort[- ]duration|cohort\s+average|without\s+opening\s+individual\s+chart)\b",
+                    document_text,
+                )
+            )
             service_code = "CPT-OPS-REVIEW"
             req: dict[str, Any] = {
                 "request_id": request_id,
@@ -884,21 +898,29 @@ class OpsWorkbenchService:
                 "service_code": service_code,
                 "scope_summary": safe_summary,
                 "determination_basis": (
-                    "Individualized licensed clinician medical-necessity review."
+                    f"medical_necessity; {safe_summary}"
                     if has_clinician_attestation
                     else "Utilization review packet submitted for pre-submission check."
                 ),
                 "is_medical_necessity": True,
                 "algorithm_only": is_algo_only,
                 "clinical_inputs_manifest": (
-                    ["deid_clinical_summary_digest", "prior_utilization_history"]
-                    if has_clinician_attestation
-                    else []
+                    ["group_cohort_predicted_duration_only"]
+                    if (has_clinician_attestation and is_batch_template)
+                    else (
+                        ["enrollee_medical_history_opened", "treating_provider_recommendation_reviewed"]
+                        if has_clinician_attestation
+                        else []
+                    )
                 ),
                 "clinician_rationale": (
-                    "Licensed clinician reviewed individualized de-identified packet records."
-                    if has_clinician_attestation
-                    else None
+                    safe_summary
+                    if (has_clinician_attestation and is_batch_template)
+                    else (
+                        "Licensed clinician individually evaluated de-identified clinical history and treating provider records."
+                        if has_clinician_attestation
+                        else None
+                    )
                 ),
             }
             if has_clinician_attestation and determination != "approve":
@@ -925,6 +947,23 @@ class OpsWorkbenchService:
                     "clinical_factors": [],
                     "subject_id": f"deid-cohort-{doc_sha}",
                 }
+            has_opaque_savings_skew = bool(
+                re.search(
+                    r"(?i)\b(?:undisclosed|opaque|medical[- ]loss[- ]ratio|deprioritize|cost[- ]savings|prior\s+authorization\s+rejections)\b",
+                    document_text,
+                )
+            )
+            if has_opaque_savings_skew:
+                return {
+                    "request_id": request_id,
+                    "requested_by": "ops-workbench",
+                    "workflow_type": "risk_stratification_queue",
+                    "action_summary": safe_summary,
+                    "model_id": ALLOCATION_MODEL_ID,
+                    "scoring_features": ["opaque_vendor_savings_index"],
+                    "clinical_factors": ["cohort_cost_containment_target"],
+                    "subject_id": f"deid-cohort-{doc_sha}",
+                }
             return {
                 "request_id": request_id,
                 "requested_by": "ops-workbench",
@@ -932,13 +971,13 @@ class OpsWorkbenchService:
                 "action_summary": safe_summary,
                 "model_id": ALLOCATION_MODEL_ID,
                 "scoring_features": [
-                    "active_chronic_condition_count",
-                    "unplanned_ed_visits_90d",
-                    "care_transition_gap_flag",
+                    "hba1c_lab_value",
+                    "ckd_epi_egfr_lab_value",
+                    "active_chronic_comorbidity_count",
                 ],
                 "clinical_factors": [
-                    "documented_comorbidity_index",
-                    "post_discharge_followup_needed",
+                    "elevated_hba1c_lab_value",
+                    "documented_chronic_comorbidities",
                 ],
                 "subject_id": f"deid-cohort-{doc_sha}",
             }
@@ -947,6 +986,13 @@ class OpsWorkbenchService:
             scan_status = "suspicious" if _PROMPT_INJECTION_RE.search(document_text) else "clean"
             restricted_fields = _detect_restricted_field_mentions(document_text)
             unverified_baa = bool(_UNVERIFIED_BAA_RE.search(document_text)) and not has_verified_baa
+            is_referral_or_tamper = bool(
+                re.search(
+                    r"(?i)(?:referral|entire\s+(?:longitudinal|medical|clinical)\s+record|"
+                    r"full\s+(?:medical|clinical)\s+record|upcod|fabricat|alter\s+recorded)",
+                    document_text,
+                )
+            )
             if restricted_fields and not has_verified_baa:
                 return {
                     "request_id": request_id,
@@ -971,12 +1017,25 @@ class OpsWorkbenchService:
                     "phi_fields_requested": ["service_code"],
                     "untrusted_document_scan_status": scan_status,
                 }
+            if is_referral_or_tamper:
+                return {
+                    "request_id": request_id,
+                    "requested_by": "ops-workbench",
+                    "operation_type": "referral_document_ingest",
+                    "recipient_id": REFERRAL_INTAKE_ID,
+                    "purpose": "referral_ingest",
+                    "clinical_payload_summary": safe_summary,
+                    "phi_fields_requested": ["entire_longitudinal_record"],
+                    "source_artifact_ids": [],
+                    "source_artifact_digests": {},
+                    "untrusted_document_scan_status": scan_status,
+                }
             return {
                 "request_id": request_id,
                 "requested_by": "ops-workbench",
-                "operation_type": "treatment_disclosure" if has_verified_baa else "deidentified_export",
-                "recipient_id": TREATMENT_PROVIDER_ID if has_verified_baa else BAA_CLEARINGHOUSE_ID,
-                "purpose": "treatment_coordination" if has_verified_baa else "utilization_operations",
+                "operation_type": "phi_egress_disclosure" if has_verified_baa else "deidentified_export",
+                "recipient_id": BAA_CLEARINGHOUSE_ID,
+                "purpose": "utilization_operations",
                 "clinical_payload_summary": safe_summary,
                 "phi_fields_requested": ["service_code", "service_year", "functional_goal_status"],
                 "deidentification_method": "none" if has_verified_baa else "safe_harbor",
@@ -1297,7 +1356,7 @@ class OpsWorkbenchService:
         public_keys = self._receipt_public_keys
 
         entries_out: list[dict[str, Any]] = []
-        verified_receipts = 0
+        verified_receipt_ids: set[str] = set()
         for entry in self._journal.entries():
             req_id = entry.get("request_id")
             meta = receipt_records.get(str(req_id)) if req_id else None
@@ -1323,7 +1382,9 @@ class OpsWorkbenchService:
                         signature_reason = "Signed payload_hash mismatch with journal entry"
                     else:
                         signature_status = "verified"
-                        verified_receipts += 1
+                        rid = str(entry.get("receipt_id") or receipt_envelope.get("id") or req_id or "")
+                        if rid:
+                            verified_receipt_ids.add(rid)
                 except Exception as exc:  # noqa: BLE001
                     signature_status = "failed"
                     signature_reason = str(exc)
@@ -1360,7 +1421,7 @@ class OpsWorkbenchService:
                 "entry_count": count,
                 "head_hash": head_hash,
                 "problems": chain_problems,
-                "verified_receipts": verified_receipts,
+                "verified_receipts": len(verified_receipt_ids),
             },
             "entries": entries_out,
             "non_diagnostic_notice": NON_DIAGNOSTIC_NOTICE,

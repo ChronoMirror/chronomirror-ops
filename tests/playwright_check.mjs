@@ -96,6 +96,16 @@ async function assertCleanLayoutAndCopy(page, label, width, extraForbidden = [])
       const foundExtra = forbiddenStrings.filter((term) => bodyText.includes(term));
       const logo = document.querySelector('[data-testid="brand-logo"]');
       const logoLoaded = Boolean(logo && logo.complete && logo.naturalWidth > 0);
+      const titleEl = document.querySelector('[data-testid="brand-title"]');
+      const titleStyle = titleEl ? getComputedStyle(titleEl) : null;
+      const titleClean = Boolean(
+        titleEl &&
+          titleEl.textContent.trim() === "ChronoMirror Ops" &&
+          titleStyle &&
+          !titleStyle.fontFamily.toLowerCase().includes("mono") &&
+          (titleStyle.backgroundColor === "rgba(0, 0, 0, 0)" || titleStyle.backgroundColor === "transparent") &&
+          titleStyle.borderTopWidth === "0px",
+      );
       const panels = Array.from(
         document.querySelectorAll(".panel, .light-well, .mono-block, .audit-row, .issue-card, .scenario-card"),
       );
@@ -115,6 +125,7 @@ async function assertCleanLayoutAndCopy(page, label, width, extraForbidden = [])
         scrollWidth: doc.scrollWidth,
         logoLoaded,
         logoWidth: logo ? logo.naturalWidth : 0,
+        titleClean,
         foundJargon,
         foundExtra,
         darkBoxes,
@@ -132,6 +143,9 @@ async function assertCleanLayoutAndCopy(page, label, width, extraForbidden = [])
   }
   if (!metrics.logoLoaded) {
     throw new Error(`[${label} @ ${width}px] Brand logo failed to load`);
+  }
+  if (!metrics.titleClean) {
+    throw new Error(`[${label} @ ${width}px] Brand title must render cleanly as editorial non-pill typography`);
   }
   if (metrics.foundJargon.length > 0) {
     throw new Error(`[${label} @ ${width}px] Developer jargon leaked into UI: ${JSON.stringify(metrics.foundJargon)}`);

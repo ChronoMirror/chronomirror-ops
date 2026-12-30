@@ -284,15 +284,20 @@ export function App() {
         <div className="brand-block">
           <img
             src="/chronomirror-mark.svg"
-            alt="ChronoMirror Ops"
+            alt="ChronoMirror Ops mark"
             className="brand-logo"
-            width={218}
-            height={40}
+            width={38}
+            height={38}
             data-testid="brand-logo"
           />
-          <span className="brand-subtitle">
-            Prior-Auth &amp; Clinical Operations Compliance Check
-          </span>
+          <div className="brand-copy">
+            <h1 className="brand-title" data-testid="brand-title">
+              ChronoMirror Ops
+            </h1>
+            <span className="brand-subtitle">
+              Prior-Auth &amp; Clinical Operations Compliance Check
+            </span>
+          </div>
         </div>
 
         <div className="status-chips">
