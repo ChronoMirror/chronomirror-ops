@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import ipaddress
 import json
 import logging
 import os
 import secrets
+import stat
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -27,6 +29,21 @@ MIN_BODY_BYTES = 4096
 MAX_BODY_BYTES = 65536
 DEFAULT_PUBLIC_ORIGIN = "https://ops.chronomirror.com"
 
+_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm", "-journal")
+_SINGLE_VALUE_SECURITY_HEADERS: frozenset[str] = frozenset(
+    {
+        "host",
+        "origin",
+        "authorization",
+        "x-forwarded-proto",
+        "fly-client-ip",
+        "x-workbench-token",
+        "content-length",
+        "sec-fetch-site",
+    }
+)
+_API_CSP = "default-src 'none'; frame-ancestors 'none'"
+
 
 def generate_session_token() -> str:
     """Return a high-entropy URL-safe session token for local browser-to-API authentication."""
@@ -44,21 +61,70 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def _fchmod_no_follow(target: Path, mode: int, *, expect_dir: bool) -> None:
+    """Tighten permissions via O_NOFOLLOW + fchmod, rejecting symlinks without modifying targets."""
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError(f"Refusing symlink path: {target.name}")
+    if expect_dir and not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Expected directory at path: {target.name}")
+    if not expect_dir and not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"Expected regular file at path: {target.name}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if expect_dir:
+        flags |= getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(target, flags)
+    try:
+        fstat = os.fstat(fd)
+        if expect_dir and not stat.S_ISDIR(fstat.st_mode):
+            raise PermissionError(f"Expected directory at path: {target.name}")
+        if not expect_dir and not stat.S_ISREG(fstat.st_mode):
+            raise PermissionError(f"Expected regular file at path: {target.name}")
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def reject_symlink_path(path: Path, *, check_sidecars: bool = True) -> None:
+    """Raise PermissionError if path or any of its SQLite sidecars is a symbolic link."""
+    candidates = [path]
+    if check_sidecars:
+        candidates.extend(Path(f"{path}{suffix}") for suffix in _SIDECAR_SUFFIXES)
+    for candidate in candidates:
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"Refusing symlink path: {candidate.name}")
+
+
 def ensure_private_dir(path: Path) -> Path:
-    """Create directory with 0o700 permissions and tighten existing mode."""
-    path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    """Create directory with 0o700 permissions via O_NOFOLLOW + fchmod, refusing symlinks."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"Refusing symlink directory: {path.name}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"Expected directory path: {path.name}")
+    _fchmod_no_follow(path, 0o700, expect_dir=True)
     return path
 
 
 def ensure_private_file(path: Path) -> Path:
-    """Tighten permissions on a sensitive SQLite or JSONL file and its WAL/SHM sidecars to 0o600."""
-    if path.exists():
-        os.chmod(path, 0o600)
-    for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = Path(f"{path}{suffix}")
-        if sidecar.exists():
-            os.chmod(sidecar, 0o600)
+    """Tighten permissions on a sensitive SQLite or JSONL file and its sidecars to 0o600 safely."""
+    reject_symlink_path(path, check_sidecars=True)
+    _fchmod_no_follow(path, 0o600, expect_dir=False)
+    for suffix in _SIDECAR_SUFFIXES:
+        _fchmod_no_follow(Path(f"{path}{suffix}"), 0o600, expect_dir=False)
     return path
 
 
@@ -146,7 +212,7 @@ def _clerk_csp_origins(clerk_frontend_api_url: str) -> list[str]:
 
 
 def build_local_csp(extra_frame_ancestors: Iterable[str] = ()) -> str:
-    """Build strict local Content-Security-Policy header (zero third-party scripts)."""
+    """Build strict local Content-Security-Policy header (zero third-party or inline scripts)."""
     ancestors = ["'self'"]
     for item in extra_frame_ancestors:
         cleaned = item.strip()
@@ -156,8 +222,9 @@ def build_local_csp(extra_frame_ancestors: Iterable[str] = ()) -> str:
         [
             "default-src 'self'",
             "base-uri 'self'",
+            "form-action 'self'",
             "object-src 'none'",
-            "script-src 'self' 'unsafe-inline'",
+            "script-src 'self'",
             "style-src 'self' 'unsafe-inline'",
             "connect-src 'self'",
             "img-src 'self' data: blob:",
@@ -172,7 +239,7 @@ def build_hosted_csp(
     clerk_frontend_api_url: str = "",
     extra_frame_ancestors: Iterable[str] = (),
 ) -> str:
-    """Build dynamic production CSP permitting isolated Clerk Core 3 sign-in flows."""
+    """Build strict production CSP permitting isolated Clerk Core 3 flows without script unsafe-inline."""
     clerk_origins = _clerk_csp_origins(clerk_frontend_api_url)
     clerk_suffix = (" " + " ".join(clerk_origins)) if clerk_origins else ""
     ancestors = ["'self'"]
@@ -183,9 +250,10 @@ def build_hosted_csp(
     directives = [
         "default-src 'self'",
         "base-uri 'self'",
+        "form-action 'self'",
         "object-src 'none'",
         (
-            "script-src 'self' 'unsafe-inline'"
+            "script-src 'self'"
             f"{clerk_suffix} https://*.clerk.accounts.dev https://*.clerk.com"
             " https://*.protect.clerk.com https://challenges.cloudflare.com"
         ),
@@ -218,24 +286,48 @@ def build_hosted_csp(
 
 
 def inject_boot_payload(html: str, boot_data: Mapping[str, Any]) -> str:
-    """Inject boot metadata safely into served index.html."""
+    """Inject boot metadata safely as non-executable application/json (no script unsafe-inline)."""
     serialized = json.dumps(boot_data, separators=(",", ":"), ensure_ascii=True)
     safe_json = serialized.replace("</", "<\\/")
-    script_tag = f"<script>window.__WORKBENCH_BOOT__={safe_json};</script>"
+    script_tag = f'<script id="workbench-boot" type="application/json">{safe_json}</script>'
     marker = "</head>"
     if marker in html:
         return html.replace(marker, f"  {script_tag}\n{marker}", 1)
     return f"{script_tag}\n{html}"
 
 
+def _parse_headers(scope: Scope) -> tuple[dict[str, str], str | None]:
+    """Parse HTTP headers, rejecting duplicate single-value security headers."""
+    grouped: dict[str, list[str]] = {}
+    for raw_k, raw_v in scope.get("headers", []):
+        key = raw_k.decode("latin-1").lower()
+        val = raw_v.decode("latin-1")
+        grouped.setdefault(key, []).append(val)
+
+    for sec_key in _SINGLE_VALUE_SECURITY_HEADERS:
+        if len(grouped.get(sec_key, ())) > 1:
+            return {}, sec_key
+
+    collapsed: dict[str, str] = {}
+    for key, values in grouped.items():
+        if key == "x-forwarded-for":
+            collapsed[key] = ", ".join(values)
+        else:
+            collapsed[key] = values[-1]
+    return collapsed, None
+
+
 def _extract_client_ip(scope: Scope, headers: Mapping[str, str], *, trust_proxy: bool) -> str:
+    """Extract client IP using authoritative Fly-Client-IP or rightmost trusted proxy XFF hop."""
     if trust_proxy:
         fly_ip = headers.get("fly-client-ip", "").strip()
         if fly_ip:
             return fly_ip
         xff = headers.get("x-forwarded-for", "").strip()
         if xff:
-            return xff.split(",")[0].strip()
+            hops = [part.strip() for part in xff.split(",") if part.strip()]
+            if hops:
+                return hops[-1]
     client = scope.get("client")
     if client and isinstance(client, (tuple, list)) and client[0]:
         return str(client[0])
@@ -293,12 +385,22 @@ class WorkbenchSecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         path: str = scope.get("path", "")
         method: str = scope.get("method", "GET").upper()
 
         if path == "/health" and method in {"GET", "HEAD"}:
             await self._call_with_security_headers(scope, receive, send, is_api=True)
+            return
+
+        headers, duplicate_header = _parse_headers(scope)
+        if duplicate_header is not None:
+            status = 403 if duplicate_header in {"host", "origin"} else 400
+            code = (
+                "invalid_host"
+                if duplicate_header == "host"
+                else ("invalid_origin" if duplicate_header == "origin" else "duplicate_header")
+            )
+            await self._reject(send, status, code, "Duplicate security header is not allowed.")
             return
 
         host_header = headers.get("host", "").strip().lower()
@@ -310,7 +412,7 @@ class WorkbenchSecurityMiddleware:
 
         if self.deployment_mode == "hosted" and is_api and self.require_https_proxy:
             forwarded_proto = headers.get("x-forwarded-proto", "").strip().lower()
-            if forwarded_proto and forwarded_proto != "https":
+            if forwarded_proto != "https":
                 await self._reject(
                     send,
                     403,
@@ -486,16 +588,18 @@ class WorkbenchSecurityMiddleware:
                     [
                         (b"x-content-type-options", b"nosniff"),
                         (b"referrer-policy", b"no-referrer"),
+                        (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+                        (b"x-frame-options", b"SAMEORIGIN"),
                         (b"cache-control", b"no-store" if is_api else b"no-cache"),
+                        (
+                            b"content-security-policy",
+                            (_API_CSP if is_api else self.csp_header).encode("latin-1"),
+                        ),
                     ]
                 )
                 if self.deployment_mode == "hosted":
                     raw_headers.append(
                         (b"strict-transport-security", b"max-age=31536000; includeSubDomains")
-                    )
-                if not is_api:
-                    raw_headers.append(
-                        (b"content-security-policy", self.csp_header.encode("latin-1"))
                     )
                 message = {**message, "headers": raw_headers}
             await send(message)
@@ -513,8 +617,14 @@ class WorkbenchSecurityMiddleware:
     ) -> None:
         resp_headers = {
             "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+            "X-Frame-Options": "SAMEORIGIN",
+            "Content-Security-Policy": _API_CSP,
             "Cache-Control": "no-store",
         }
+        if self.deployment_mode == "hosted":
+            resp_headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         if extra_headers:
             resp_headers.update(extra_headers)
         response = JSONResponse(

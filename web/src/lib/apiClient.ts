@@ -11,7 +11,23 @@ import type {
 import { FALLBACK_SCENARIOS, NON_DIAGNOSTIC_FALLBACK } from "../data/fallbackScenarios";
 
 export function readBootPayload(): BootPayload {
-  const boot = typeof window !== "undefined" ? window.__WORKBENCH_BOOT__ : undefined;
+  let boot: BootPayload | undefined;
+  if (typeof document !== "undefined") {
+    const bootEl = document.getElementById("workbench-boot");
+    if (bootEl?.textContent) {
+      try {
+        const parsed = JSON.parse(bootEl.textContent) as BootPayload;
+        if (parsed && typeof parsed === "object") {
+          boot = parsed;
+        }
+      } catch {
+        // Ignore malformed boot block and fall back cleanly.
+      }
+    }
+  }
+  if (!boot && typeof window !== "undefined") {
+    boot = window.__WORKBENCH_BOOT__;
+  }
   if (boot && typeof boot.token === "string") {
     return {
       ...boot,

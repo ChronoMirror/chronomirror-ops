@@ -243,7 +243,45 @@ async function main() {
       throw new Error(`Expected 403 on X-Forwarded-Proto: http, got ${httpProtoRes.status}`);
     }
 
-    for (let i = 0; i < 20; i += 1) {
+    const omittedProtoRes = await fetch(`${baseUrl}/api/usage`, {
+      headers: { Authorization: `Bearer ${userAJwt}` },
+    });
+    if (omittedProtoRes.status !== 403) {
+      throw new Error(`Expected 403 on omitted X-Forwarded-Proto, got ${omittedProtoRes.status}`);
+    }
+
+    // Verify strict CSP without script-src 'unsafe-inline' and external /auth/dialog.js
+    const homeRes = await fetch(`${baseUrl}/`);
+    const homeCsp = homeRes.headers.get("content-security-policy") || "";
+    const scriptDirective = homeCsp
+      .split(";")
+      .map((s) => s.trim())
+      .find((s) => s.startsWith("script-src")) || "";
+    if (scriptDirective.includes("'unsafe-inline'")) {
+      throw new Error(`Unexpected 'unsafe-inline' in hosted script-src CSP: ${scriptDirective}`);
+    }
+    const dlgRes = await fetch(`${baseUrl}/auth/dialog`);
+    const dlgText = await dlgRes.text();
+    if (!dlgText.includes('id="auth-dialog-config"') || !dlgText.includes('/auth/dialog.js')) {
+      throw new Error("Expected /auth/dialog to use external /auth/dialog.js and application/json config");
+    }
+
+    // Trigger a User A block before quota loop so cross-tenant shadow/audit isolation is exercised
+    const userABlock = await fetch(`${baseUrl}/api/evaluate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: baseUrl,
+        "X-Forwarded-Proto": "https",
+        Authorization: `Bearer ${userAJwt}`,
+      },
+      body: JSON.stringify({ scenario_id: "alloc_cost_zip_proxy_bias" }),
+    });
+    if (userABlock.status !== 200) {
+      throw new Error(`Expected 200 on User A block scenario, got ${userABlock.status}`);
+    }
+
+    for (let i = 0; i < 19; i += 1) {
       const evRes = await fetch(`${baseUrl}/api/evaluate`, {
         method: "POST",
         headers: {
@@ -255,7 +293,7 @@ async function main() {
         body: JSON.stringify({ scenario_id: "pa_clinician_signed_review" }),
       });
       if (evRes.status !== 200) {
-        throw new Error(`Expected 200 on eval #${i + 1}, got ${evRes.status}`);
+        throw new Error(`Expected 200 on eval #${i + 2}, got ${evRes.status}`);
       }
     }
     const overQuota = await fetch(`${baseUrl}/api/evaluate`, {
@@ -272,7 +310,24 @@ async function main() {
       throw new Error(`Expected 429 on 21st eval, got ${overQuota.status}`);
     }
 
+    // Cross-tenant isolation: User B must see 0 shadow cards, 0 occurrences, and 0 audit entries before running
     const userBJwt = signJwt({ sub: "user_ops_hosted_b" });
+    const shadowB = await (
+      await fetch(`${baseUrl}/api/shadow-report`, {
+        headers: { "X-Forwarded-Proto": "https", Authorization: `Bearer ${userBJwt}` },
+      })
+    ).json();
+    const auditB = await (
+      await fetch(`${baseUrl}/api/audit`, {
+        headers: { "X-Forwarded-Proto": "https", Authorization: `Bearer ${userBJwt}` },
+      })
+    ).json();
+    if (shadowB.cards.length !== 0 || shadowB.report.totals.occurrences !== 0 || auditB.chain.entry_count !== 0) {
+      throw new Error(
+        `Cross-tenant leakage detected for User B: shadow=${JSON.stringify(shadowB.report.totals)} audit=${JSON.stringify(auditB.chain)}`,
+      );
+    }
+
     const userBRes = await fetch(`${baseUrl}/api/evaluate`, {
       method: "POST",
       headers: {
@@ -313,7 +368,10 @@ async function main() {
     await anonCtx.close();
 
     // 3. OAuth redirect auto-resume via __client_uat cookie + [401, 200] skipCache retry
-    const oauthCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const oauthCtx = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      extraHTTPHeaders: { "X-Forwarded-Proto": "https" },
+    });
     await oauthCtx.addCookies([
       {
         name: "__client_uat",
@@ -459,6 +517,45 @@ async function main() {
     }
     await oauthCtx.close();
 
+    // 4. Verify /auth/dialog runs cleanly with external /auth/dialog.js under strict CSP (0 console/page errors)
+    const dialogCtx = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      extraHTTPHeaders: { "X-Forwarded-Proto": "https" },
+    });
+    const dialogPage = await dialogCtx.newPage();
+    const dialogConsoleErrors = [];
+    const dialogPageErrors = [];
+    dialogPage.on("console", (msg) => {
+      if (msg.type() === "error") dialogConsoleErrors.push(msg.text());
+    });
+    dialogPage.on("pageerror", (err) => dialogPageErrors.push(String(err)));
+    await dialogPage.route(`${TEST_ISSUER}/npm/@clerk/ui@1/dist/ui.browser.js`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/javascript",
+        body: "window.__internal_ClerkUICtor = class MockDialogUI {};",
+      });
+    });
+    await dialogPage.route(`${TEST_ISSUER}/npm/@clerk/clerk-js@6/dist/clerk.browser.js`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/javascript",
+        body: "window.Clerk = { load: function () { return Promise.resolve(); }, mountSignIn: function () {}, addListener: function () { return function () {}; } };",
+      });
+    });
+    await dialogPage.goto(`${baseUrl}/auth/dialog`, { waitUntil: "networkidle" });
+    await dialogPage.waitForSelector('[data-testid="auth-dialog-card"]');
+    const dialogStatus = (await dialogPage.locator('[data-testid="auth-dialog-status"]').innerText()).trim();
+    if (!dialogStatus.includes("Sign in with your ChronoMirror Ops account")) {
+      throw new Error(`Unexpected /auth/dialog status text: ${dialogStatus}`);
+    }
+    if (dialogConsoleErrors.length > 0 || dialogPageErrors.length > 0) {
+      throw new Error(
+        `Hosted /auth/dialog CSP/runtime errors: console=${JSON.stringify(dialogConsoleErrors)} page=${JSON.stringify(dialogPageErrors)}`,
+      );
+    }
+    await dialogCtx.close();
+
     console.log(
       JSON.stringify(
         {
@@ -469,6 +566,9 @@ async function main() {
           leeway_30s_status: leewayRes.status,
           wrong_issuer_status: wrongIssRes.status,
           http_proto_status: httpProtoRes.status,
+          omitted_proto_status: omittedProtoRes.status,
+          csp_no_script_unsafe_inline: true,
+          cross_tenant_user_b_isolated: true,
           quota_21st_status: overQuota.status,
           isolated_user_b_status: userBRes.status,
           pre_signin_api_calls: preSignInApiCalls,
@@ -476,6 +576,7 @@ async function main() {
           oauth_auto_resume_ok: true,
           precheck_401_refresh_retry_statuses: precheckStatuses,
           signout_stays_signed_out: true,
+          auth_dialog_external_js_ok: true,
           browser_storage_writes: 0,
           dark_boxes: 0,
           jargon_leaks: 0,

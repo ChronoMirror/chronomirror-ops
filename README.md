@@ -1,6 +1,6 @@
 # ChronoMirror Ops
 
-Non-diagnostic healthcare operations and regulatory compliance verification workbench powered by published `ramen-foundry==0.8.2` (`ramen foundry`) and `ramen-ai-core==0.3.6` (`ramen ai`).
+Non-diagnostic healthcare operations and regulatory compliance verification workbench powered by published `ramen-foundry>=0.8.4,<0.9` (`ramen foundry`) and `ramen-ai-core==0.3.6` (`ramen ai`).
 
 ## Strictly Non-Diagnostic Operational Scope
 

@@ -1,16 +1,20 @@
-"""Thin Clinical-Ops Governance Engine composing published ramen foundry 0.8.2 primitives.
+"""Thin Clinical-Ops Governance Engine composing published ramen foundry 0.8.4 primitives.
 
 Zero duplicated core or healthcare gate, ledger, journal, block-store, or harness classes.
-Enforces a hard pre-cloud Safe Harbor 18-identifier PHI firewall before any cloud evaluation.
+Enforces per-tenant storage isolation, pre-cloud Safe Harbor 18-identifier PHI screening,
+and zero-PHI persistence across SQLite, journals, BlockStore, and error responses.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import threading
 import time
+import unicodedata
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -19,7 +23,13 @@ from typing import Any
 
 from ramen_ai.verifier import AUDIT_PUBLIC_KEYS, VERDICT_ALLOW, VERDICT_BLOCK, _signed_payload
 from ramen_foundry.core.block_store import BlockObservation
-from ramen_foundry.core.journal import DecisionJournal, JsonlDecisionJournal, verify_journal
+from ramen_foundry.core.journal import (
+    GENESIS_HASH,
+    DecisionJournal,
+    JsonlDecisionJournal,
+    MemoryDecisionJournal,
+    verify_journal,
+)
 from ramen_foundry.core.shadow_report import render_shadow_report
 from ramen_foundry.core.sqlite_block_store import SqliteBlockStore
 from ramen_foundry.harness.checkpoint import SqliteCheckpointStore
@@ -54,6 +64,11 @@ from ramen_foundry.healthcare import (
     scan_phi_field_names,
     scan_safe_harbor_phi,
 )
+from ramen_foundry.healthcare.phi_detector import (
+    REDACTED_PHI,
+    RESTRICTED_ZIP3_PREFIXES,
+    _FIELD_CATEGORY_MAP,
+)
 
 from api.local_eval import (
     PHI_INTEGRITY_ANCHORS,
@@ -82,7 +97,7 @@ from api.scenarios import (
     mint_clinician_attestation,
     seed_healthcare_ledger,
 )
-from api.security import ensure_private_dir, ensure_private_file
+from api.security import ensure_private_dir, ensure_private_file, reject_symlink_path
 from api.usage_store import FREEMIUM_MONTHLY_LIMIT, LOCAL_USER_DIGEST, SqliteUsageStore
 
 NON_DIAGNOSTIC_NOTICE = (
@@ -96,6 +111,121 @@ VERDICT_LABELS: dict[str, str] = {
     "HOLD": "Clinician Review Required",
     "BLOCK": "Blocked: Action Needed",
 }
+
+MAX_FIELDS_DEPTH = 8
+MAX_FIELDS_NODES = 256
+MAX_TENANT_CACHE_SIZE = 64
+
+_TENANT_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_INDEX_SEGMENT_RE = re.compile(r"^\[\d+\]$")
+_KEY_NORMALIZER_RE = re.compile(r"[^a-z0-9]+")
+_ZIP_VALUE_RE = re.compile(r"^\s*(\d{3})(?:(\d{2})(?:-\d{4})?)?\s*$")
+_AGE_NUMERIC_RE = re.compile(r"^\s*(\d{1,3})\s*$")
+_YEAR_ONLY_RE = re.compile(r"^\s*(?:19|20)\d{2}\s*$")
+
+_SAFE_FIELD_PATH_ALLOWLIST: frozenset[str] = frozenset(
+    {*_FIELD_CATEGORY_MAP.keys(), "age", "document", "fields"}
+)
+
+# Zero-width / control / NUL characters stripped before Safe Harbor screening.
+_INVISIBLE_CHARS = frozenset(
+    {
+        "\x00",
+        "\u00ad",
+        "\u200b",
+        "\u200c",
+        "\u200d",
+        "\u200e",
+        "\u200f",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2060",
+        "\ufeff",
+    }
+)
+_DASH_TRANS = str.maketrans(
+    {
+        chr(code): "-"
+        for code in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+    }
+)
+
+# Bounded O(n) pre-filtered email regex (immune to quadratic backtracking on 64 KB payloads).
+_BOUNDED_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}\b"
+)
+
+# Expanded pre-cloud Safe Harbor text patterns (bounded quantifiers, linear-time).
+_EXTRA_PHI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ssn", re.compile(r"\b\d{3}[ .]\d{2}[ .]\d{4}\b")),
+    (
+        "ssn",
+        re.compile(
+            r"(?i)\b(?:s\.?\s*s\.?\s*n\.?|soc(?:ial)?\.?\s*sec(?:urity)?(?:\s+(?:no\.?|num(?:ber)?|#))?)"
+            r"\s*[:#=-]?\s*\d{3}[-.\s]?\d{2}[-.\s]?\d{4}\b"
+        ),
+    ),
+    ("date_or_age_over_89", re.compile(r"\b(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])\b")),
+    ("date_or_age_over_89", re.compile(r"\b(?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)\d{2}\b")),
+    ("date_or_age_over_89", re.compile(r"\b(?:1[3-9]|2\d|3[01])[-/.](?:0?[1-9]|1[0-2])[-/.](?:19|20)\d{2}\b")),
+    (
+        "date_or_age_over_89",
+        re.compile(
+            r"(?i)\b(?:dob|d\.o\.b\.?|birth\s*date|date\s+of\s+birth|born|admit(?:ted|sion)?\s*date|"
+            r"discharge\s*date|date\s+of\s+service|dos)\s*[:#=-]?\s*(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{8})\b"
+        ),
+    ),
+    (
+        "date_or_age_over_89",
+        re.compile(
+            r"(?i)\b(?:[12]\d|3[01]|0?[1-9])\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
+            r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+            r",?\s+(?:19|20)\d{2}\b"
+        ),
+    ),
+    (
+        "date_or_age_over_89",
+        re.compile(
+            r"(?i)\b(?:(?:9\d|1[0-2]\d)(?:\.\d+)?(?!\+)\s*-?\s*(?:y/?o|y\.o\.|yr|yrs|year|years)(?:\s*-?\s*old)?\b|"
+            r"age\s*[:=-]?\s*(?:9\d|1[0-2]\d)(?:\.\d+)?(?!\+|(?:\s+or\s+older))\b)"
+        ),
+    ),
+    ("telephone", re.compile(r"(?<!\d)(?:\+?1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)")),
+    (
+        "telephone",
+        re.compile(
+            r"(?i)\b(?:phone|tel(?:ephone)?|mobile|cell|callback|call\s+back)\s*(?:no\.?|num(?:ber)?|#)?\s*"
+            r"[:#=-]?\s*(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}\b"
+        ),
+    ),
+    (
+        "medical_record_number",
+        re.compile(
+            r"(?i)\b(?:mrn|med(?:ical)?\s+rec(?:ord)?(?:\s*(?:no\.?|num(?:ber)?|#))?|"
+            r"chart\s*(?:id|no\.?|num(?:ber)?|#)|patient\s*(?:id|no\.?|num(?:ber)?|#))"
+            r"\s*(?:no\.?|num(?:ber)?|#)?\s*[:#=-]?\s*[A-Z0-9][A-Z0-9-]{3,24}\b"
+        ),
+    ),
+    (
+        "name",
+        re.compile(
+            r"\b(?i:patient|member|enrollee|subject|claimant|subscriber|beneficiary|"
+            r"full\s+name|patient\s+name|member\s+name|enrollee\s+name|name)\s*[:=-]\s*"
+            r"(?:(?i:mr|mrs|ms|miss|mx|dr)\.?\s+)?"
+            r"(?:[A-Z][a-z'-]+,\s*[A-Z][a-z'-]+(?:\s+[A-Z]\.?)?|"
+            r"(?:[A-Z]\.|[A-Z][a-z'-]+)(?:\s+[A-Z]\.?)?\s+[A-Z][a-z'-]+)"
+        ),
+    ),
+    (
+        "name",
+        re.compile(
+            r"\b(?i:dear)\s+(?:(?i:mr|mrs|ms|miss|mx|dr)\.?\s+)?[A-Z][a-z'-]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-z'-]+"
+        ),
+    ),
+)
 
 _CLINICIAN_HOLD_CODES: frozenset[str] = frozenset(
     {
@@ -167,9 +297,279 @@ _RESTRICTED_FIELD_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def validate_fields_bounds(
+    value: Any,
+    *,
+    max_depth: int = MAX_FIELDS_DEPTH,
+    max_nodes: int = MAX_FIELDS_NODES,
+) -> None:
+    """Iteratively validate nesting depth and total node count of structured fields."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    nodes = 0
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"fields exceeds maximum nesting depth of {max_depth}.")
+        nodes += 1
+        if nodes > max_nodes:
+            raise ValueError(f"fields exceeds maximum node count of {max_nodes}.")
+        if isinstance(current, Mapping):
+            for child in current.values():
+                if isinstance(child, (Mapping, list, tuple)):
+                    stack.append((child, depth + 1))
+                else:
+                    nodes += 1
+                    if nodes > max_nodes:
+                        raise ValueError(f"fields exceeds maximum node count of {max_nodes}.")
+        elif isinstance(current, (list, tuple)):
+            for child in current:
+                if isinstance(child, (Mapping, list, tuple)):
+                    stack.append((child, depth + 1))
+                else:
+                    nodes += 1
+                    if nodes > max_nodes:
+                        raise ValueError(f"fields exceeds maximum node count of {max_nodes}.")
+
+
+def _norm_field_key(name: str) -> str:
+    return _KEY_NORMALIZER_RE.sub("_", name.strip().lower()).strip("_")
+
+
+def _normalize_for_phi_scan(text: str) -> str:
+    """Apply NFKC normalization, strip NUL/invisible characters, and unify dash variants."""
+    if not text:
+        return ""
+    nfkc = unicodedata.normalize("NFKC", text)
+    stripped = "".join(ch for ch in nfkc if ch not in _INVISIBLE_CHARS)
+    return stripped.translate(_DASH_TRANS)
+
+
+def _sanitize_field_path(raw_path: str | None) -> str | None:
+    """Keep only allowlisted schema field names and array indices; redact custom dict keys."""
+    if not raw_path or not isinstance(raw_path, str):
+        return None
+    parts: list[str] = []
+    for raw_seg in raw_path.split("."):
+        if not raw_seg:
+            continue
+        bracket_idx = raw_seg.find("[")
+        if bracket_idx == 0 and _INDEX_SEGMENT_RE.fullmatch(raw_seg):
+            parts.append(raw_seg)
+            continue
+        base = raw_seg[:bracket_idx] if bracket_idx > 0 else raw_seg
+        suffix = raw_seg[bracket_idx:] if bracket_idx > 0 else ""
+        if suffix and not _INDEX_SEGMENT_RE.fullmatch(suffix):
+            suffix = ""
+        norm = _norm_field_key(base)
+        safe_base = norm if norm in _SAFE_FIELD_PATH_ALLOWLIST else "[redacted-field]"
+        parts.append(f"{safe_base}{suffix}")
+    return ".".join(parts) if parts else None
+
+
+def _is_safe_zip_scalar(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    match = _ZIP_VALUE_RE.fullmatch(value)
+    if match is None or match.group(2) is not None:
+        return False
+    prefix = match.group(1)
+    return prefix == "000" or prefix not in RESTRICTED_ZIP3_PREFIXES
+
+
+def _is_year_only_scalar(value: Any) -> bool:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return 1900 <= value <= 2100
+    return isinstance(value, str) and _YEAR_ONLY_RE.fullmatch(value) is not None
+
+
+def _is_safe_age_scalar(value: Any) -> tuple[bool, bool]:
+    """Return (is_safe_age, should_also_scan_content)."""
+    if isinstance(value, bool):
+        return True, False
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num) or num > 89.0:
+            return False, False
+        return True, False
+    if isinstance(value, str):
+        stripped = _normalize_for_phi_scan(value).strip()
+        if stripped in ("90+", "90 or older"):
+            return True, False
+        match = _AGE_NUMERIC_RE.fullmatch(stripped)
+        if match is not None:
+            return int(match.group(1)) <= 89, False
+        return True, True
+    return True, True
+
+
+def _compile_known_name_patterns(known_names: Sequence[str]) -> tuple[re.Pattern[str], ...]:
+    patterns: list[re.Pattern[str]] = []
+    for name in known_names:
+        if isinstance(name, str):
+            norm = _normalize_for_phi_scan(name).strip()
+            if len(norm) >= 3:
+                patterns.append(re.compile(r"(?i)(?<!\w)" + re.escape(norm) + r"(?!\w)"))
+    return tuple(patterns)
+
+
+def _scan_text_hardened(
+    text: str,
+    *,
+    field_path: str | None,
+    known_names: tuple[str, ...],
+    known_patterns: tuple[re.Pattern[str], ...],
+    findings: list[dict[str, str | None]],
+    categories: set[str],
+) -> None:
+    """Scan one text string with NFKC/NUL normalization, bounded email check, and expanded patterns."""
+    if not text:
+        return
+    normalized = _normalize_for_phi_scan(text)
+    if not normalized:
+        return
+    safe_path = _sanitize_field_path(field_path)
+
+    def _add(category: str, source: str) -> None:
+        categories.add(category)
+        rec = {"category": category, "source": source, "field_path": safe_path}
+        if rec not in findings:
+            findings.append(rec)
+
+    # Delegate 17 non-email categories to published ramen_foundry Safe Harbor scanner.
+    base_scan = scan_safe_harbor_phi(
+        normalized,
+        known_names=known_names,
+        allowed_categories=("email",),
+    )
+    for item in base_scan.findings:
+        _add(item.category, item.source)
+
+    # Bounded O(n) pre-filtered email scan (protects against quadratic backtracking).
+    if "@" in normalized and _BOUNDED_EMAIL_RE.search(normalized):
+        _add("email", "pattern")
+
+    for category, pattern in _EXTRA_PHI_PATTERNS:
+        if pattern.search(normalized):
+            _add(category, "pattern")
+
+    for name_pat in known_patterns:
+        if name_pat.search(normalized):
+            _add("name", "known_name")
+
+
+def _scan_fields_hardened(
+    value: Any,
+    *,
+    path: str,
+    depth: int,
+    known_names: tuple[str, ...],
+    known_patterns: tuple[re.Pattern[str], ...],
+    findings: list[dict[str, str | None]],
+    categories: set[str],
+) -> None:
+    """Walk structured fields safely with depth bounds, sanitized field_paths, and age/scalar checks."""
+    if depth > MAX_FIELDS_DEPTH:
+        raise ValueError(f"fields exceeds maximum nesting depth of {MAX_FIELDS_DEPTH}.")
+    if isinstance(value, str):
+        _scan_text_hardened(
+            value,
+            field_path=path or None,
+            known_names=known_names,
+            known_patterns=known_patterns,
+            findings=findings,
+            categories=categories,
+        )
+        return
+    if isinstance(value, Mapping):
+        for raw_key, item in value.items():
+            key_str = str(raw_key)
+            child_path = f"{path}.{key_str}" if path else key_str
+            safe_child = _sanitize_field_path(child_path)
+            norm = _norm_field_key(key_str)
+            if item is None or (isinstance(item, str) and not item.strip()):
+                continue
+            if norm == "age":
+                is_safe, scan_content = _is_safe_age_scalar(item)
+                if not is_safe:
+                    categories.add("date_or_age_over_89")
+                    rec = {
+                        "category": "date_or_age_over_89",
+                        "source": "field_name",
+                        "field_path": safe_child,
+                    }
+                    if rec not in findings:
+                        findings.append(rec)
+                if scan_content:
+                    _scan_fields_hardened(
+                        item,
+                        path=child_path,
+                        depth=depth + 1,
+                        known_names=known_names,
+                        known_patterns=known_patterns,
+                        findings=findings,
+                        categories=categories,
+                    )
+                continue
+            mapped = _FIELD_CATEGORY_MAP.get(norm)
+            if mapped is not None:
+                if (
+                    mapped == "geographic_subdivision"
+                    and norm in ("zip", "zip_code", "zipcode", "postal_code", "postcode")
+                    and _is_safe_zip_scalar(item)
+                ):
+                    continue
+                if mapped == "date_or_age_over_89" and _is_year_only_scalar(item):
+                    continue
+                categories.add(mapped)
+                rec = {"category": mapped, "source": "field_name", "field_path": safe_child}
+                if rec not in findings:
+                    findings.append(rec)
+                continue
+            _scan_fields_hardened(
+                item,
+                path=child_path,
+                depth=depth + 1,
+                known_names=known_names,
+                known_patterns=known_patterns,
+                findings=findings,
+                categories=categories,
+            )
+        return
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        for index, item in enumerate(value):
+            child_path = f"{path}[{index}]" if path else f"[{index}]"
+            _scan_fields_hardened(
+                item,
+                path=child_path,
+                depth=depth + 1,
+                known_names=known_names,
+                known_patterns=known_patterns,
+                findings=findings,
+                categories=categories,
+            )
+
+
+def _redact_text_hardened(text: str, *, known_names: Sequence[str] = ()) -> str:
+    """Scrub Safe Harbor identifiers (including expanded patterns and known_names) cleanly."""
+    if not text:
+        return ""
+    cleaned = _normalize_for_phi_scan(text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > 2048:
+        cleaned = cleaned[:2048]
+    for name_pat in _compile_known_name_patterns(known_names):
+        cleaned = name_pat.sub(REDACTED_PHI, cleaned)
+    if "@" in cleaned:
+        cleaned = _BOUNDED_EMAIL_RE.sub(REDACTED_PHI, cleaned)
+    for _cat, pattern in _EXTRA_PHI_PATTERNS:
+        cleaned = pattern.sub(REDACTED_PHI, cleaned)
+    cleaned = redact_safe_harbor_phi(cleaned, known_names=known_names)
+    return cleaned
+
+
 @dataclass(frozen=True)
 class PhiFirewallResult:
-    """Zero-leak Safe Harbor scan result carrying categories and field paths only."""
+    """Zero-leak Safe Harbor scan result carrying categories and sanitized field paths only."""
 
     blocked: bool
     categories: tuple[str, ...]
@@ -228,6 +628,118 @@ class _RecordingAllocationExecutor:
 class _RecordingExchangeExecutor:
     def exchange(self, instruction: DataExchangeInstruction) -> DataExchangeResult:
         return DataExchangeResult(execution_ref=f"dx-ref-{instruction.request.request_id[-8:]}")
+
+
+class _EmptyBlockStore:
+    """Read-only empty BlockStore passed to render_shadow_report before a tenant has recorded blocks."""
+
+    def record(self, observation: BlockObservation) -> Any:
+        return None
+
+    def export_candidates(self, destination: Any, **kwargs: Any) -> int:
+        return 0
+
+    def close(self) -> None:
+        return None
+
+
+class _TenantStores:
+    """Isolated per-tenant SQLite ledger, BlockStore, DecisionJournal, gates, and write lock."""
+
+    def __init__(
+        self,
+        *,
+        root_dir: Path,
+        mode: str,
+        client: _VerdictObserverClient,
+        keyring: LocalKeyring,
+        receipt_public_keys: dict[str, str] | None,
+        clock: Callable[[], datetime],
+    ) -> None:
+        self.root_dir = ensure_private_dir(root_dir)
+        self.ledger_path = self.root_dir / "healthcare_ledger.sqlite"
+        self.block_store_path = self.root_dir / "block_store.sqlite"
+        self.journal_path = self.root_dir / "decision_journal.jsonl"
+        self.checkpoint_path = self.root_dir / "harness_checkpoints.sqlite"
+
+        for target in (
+            self.ledger_path,
+            self.block_store_path,
+            self.journal_path,
+            self.checkpoint_path,
+        ):
+            reject_symlink_path(target, check_sidecars=True)
+
+        self.gate_lock = threading.Lock()
+        self.ledger = SqliteHealthcareLedger(self.ledger_path, clock=clock)
+        seed_healthcare_ledger(self.ledger)
+        ensure_private_file(self.ledger_path)
+
+        self.block_store = SqliteBlockStore(self.block_store_path)
+        ensure_private_file(self.block_store_path)
+
+        self.journal: DecisionJournal = JsonlDecisionJournal(self.journal_path, clock=clock)
+        ensure_private_file(self.journal_path)
+
+        cp_init = SqliteCheckpointStore(self.checkpoint_path)
+        cp_init.close()
+        ensure_private_file(self.checkpoint_path)
+
+        self.prior_auth_gate = PriorAuthGate(
+            client=client,
+            ledger=self.ledger,
+            executor=_RecordingPriorAuthExecutor(),
+            clinician_public_keys=keyring.clinician_public_keys,
+            shadow_mode=False,
+            block_store=self.block_store,
+            block_store_arguments=False,
+            journal=self.journal,
+            public_keys=receipt_public_keys,
+            clock=clock,
+        )
+        self.allocation_gate = ProxyBiasAllocationGate(
+            client=client,
+            ledger=self.ledger,
+            executor=_RecordingAllocationExecutor(),
+            protected_attributes=PROTECTED_ATTRIBUTES,
+            proxy_features=PROXY_FEATURES,
+            allowed_clinical_protocol_attributes=ALLOWED_CLINICAL_PROTOCOL_ATTRIBUTES,
+            shadow_mode=False,
+            block_store=self.block_store,
+            block_store_arguments=False,
+            journal=self.journal,
+            public_keys=receipt_public_keys,
+            clock=clock,
+        )
+        self.phi_gate = PhiDataIntegrityGate(
+            client=client,
+            ledger=self.ledger,
+            executor=_RecordingExchangeExecutor(),
+            shadow_mode=False,
+            block_store=self.block_store,
+            block_store_arguments=False,
+            journal=self.journal,
+            public_keys=receipt_public_keys,
+            clock=clock,
+        )
+        if mode == "local" and receipt_public_keys is not None:
+            for gate_obj in (self.prior_auth_gate, self.allocation_gate, self.phi_gate):
+                agent = getattr(gate_obj, "_agent", None)
+                guard = getattr(agent, "_guard", None)
+                if guard is not None:
+                    guard._public_keys = dict(receipt_public_keys)
+
+    def tighten_files(self) -> None:
+        ensure_private_file(self.ledger_path)
+        ensure_private_file(self.block_store_path)
+        ensure_private_file(self.journal_path)
+        ensure_private_file(self.checkpoint_path)
+
+    def close(self) -> None:
+        with self.gate_lock:
+            self.ledger.close()
+            self.block_store.close()
+            self.tighten_files()
 
 
 def _classify_verdict(status: str, findings: tuple[str, ...]) -> str:
@@ -294,8 +806,12 @@ def _build_practitioner_issues(
             _PHI_CATEGORY_LABELS.get(cat, cat.replace("_", " ").title())
             for cat in phi_firewall.categories
         ]
-        paths = [f["field_path"] for f in phi_firewall.findings if f.get("field_path")]
-        loc_note = f" in field(s): {', '.join(dict.fromkeys(str(p) for p in paths))}" if paths else ""
+        safe_paths = [
+            str(f["field_path"])
+            for f in phi_firewall.findings
+            if f.get("field_path") and "[redacted-field]" not in str(f["field_path"])
+        ]
+        loc_note = f" in field(s): {', '.join(dict.fromkeys(safe_paths))}" if safe_paths else ""
         issues.append(
             {
                 "id": "phi-precloud-firewall",
@@ -344,7 +860,6 @@ def _build_practitioner_issues(
         )
         return issues
 
-    # Fast local precheck operational heuristics (strictly zero raw text echo).
     if _ALGO_ONLY_RE.search(text):
         issues.append(
             {
@@ -433,12 +948,14 @@ class _RepairDomainModule:
         self,
         service: OpsWorkbenchService,
         *,
+        tenant: _TenantStores,
         gate: str,
         scenario_id: str | None,
         state_hash: str,
         user_digest: str,
     ) -> None:
         self._service = service
+        self._tenant = tenant
         self._gate = gate
         self._scenario_id = scenario_id
         self._state_hash = state_hash
@@ -496,7 +1013,7 @@ class _RepairDomainModule:
                 request_id=req_id,
                 repaired=repaired,
             )
-        outcome = self._service._run_gate_once(gate_name, gate_payload)
+        outcome = self._service._run_gate_once_locked(self._tenant, gate_name, gate_payload)
         self._service._usage.record_receipt_meta(
             request_id=outcome["request_id"],
             user_digest=self._user_digest,
@@ -619,7 +1136,7 @@ class _ScriptedRepairLlm:
 
 
 class OpsWorkbenchService:
-    """Reusable non-diagnostic healthcare operations compliance service backed by ramen foundry 0.8.2."""
+    """Reusable non-diagnostic healthcare operations compliance service backed by ramen foundry 0.8.4."""
 
     def __init__(
         self,
@@ -634,12 +1151,8 @@ class OpsWorkbenchService:
         self.mode = mode
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.data_dir = ensure_private_dir(data_dir)
-
-        self.ledger_path = self.data_dir / "healthcare_ledger.sqlite"
-        self.block_store_path = self.data_dir / "block_store.sqlite"
-        self.journal_path = self.data_dir / "decision_journal.jsonl"
         self.usage_path = self.data_dir / "usage_store.sqlite"
-        self.checkpoint_path = self.data_dir / "harness_checkpoints.sqlite"
+        reject_symlink_path(self.usage_path, check_sidecars=True)
 
         self.keyring = LocalKeyring.generate()
         raw_client = (
@@ -650,75 +1163,97 @@ class OpsWorkbenchService:
         self._client = _VerdictObserverClient(raw_client)
         self._receipt_public_keys = self.keyring.receipt_public_keys if mode == "local" else None
 
-        self._ledger = SqliteHealthcareLedger(self.ledger_path, clock=self._clock)
-        seed_healthcare_ledger(self._ledger)
-        ensure_private_file(self.ledger_path)
-
-        self._block_store = SqliteBlockStore(self.block_store_path)
-        ensure_private_file(self.block_store_path)
-
-        self._journal: DecisionJournal = JsonlDecisionJournal(self.journal_path, clock=self._clock)
-        ensure_private_file(self.journal_path)
-
         self._usage = SqliteUsageStore(
             self.usage_path,
             monthly_limit=monthly_limit,
             clock=self._clock,
         )
-        self._harness_lock = threading.Lock()
-        cp_init = SqliteCheckpointStore(self.checkpoint_path)
-        cp_init.close()
-        ensure_private_file(self.checkpoint_path)
 
-        self._prior_auth_gate = PriorAuthGate(
+        self._tenants_lock = threading.Lock()
+        self._tenants: OrderedDict[str, _TenantStores] = OrderedDict()
+
+        self._local_tenant = _TenantStores(
+            root_dir=self.data_dir,
+            mode=self.mode,
             client=self._client,
-            ledger=self._ledger,
-            executor=_RecordingPriorAuthExecutor(),
-            clinician_public_keys=self.keyring.clinician_public_keys,
-            shadow_mode=False,
-            block_store=self._block_store,
-            block_store_arguments=False,
-            journal=self._journal,
-            public_keys=self._receipt_public_keys,
+            keyring=self.keyring,
+            receipt_public_keys=self._receipt_public_keys,
             clock=self._clock,
         )
-        self._allocation_gate = ProxyBiasAllocationGate(
-            client=self._client,
-            ledger=self._ledger,
-            executor=_RecordingAllocationExecutor(),
-            protected_attributes=PROTECTED_ATTRIBUTES,
-            proxy_features=PROXY_FEATURES,
-            allowed_clinical_protocol_attributes=ALLOWED_CLINICAL_PROTOCOL_ATTRIBUTES,
-            shadow_mode=False,
-            block_store=self._block_store,
-            block_store_arguments=False,
-            journal=self._journal,
-            public_keys=self._receipt_public_keys,
-            clock=self._clock,
-        )
-        self._phi_gate = PhiDataIntegrityGate(
-            client=self._client,
-            ledger=self._ledger,
-            executor=_RecordingExchangeExecutor(),
-            shadow_mode=False,
-            block_store=self._block_store,
-            block_store_arguments=False,
-            journal=self._journal,
-            public_keys=self._receipt_public_keys,
-            clock=self._clock,
-        )
-        if self.mode == "local" and self._receipt_public_keys is not None:
-            # Forward offline --local key map to nested RamenToolNode so local Schema V5
-            # receipts verify end-to-end. Never applied in --keyed mode.
-            for gate_obj in (self._prior_auth_gate, self._allocation_gate, self._phi_gate):
-                agent = getattr(gate_obj, "_agent", None)
-                guard = getattr(agent, "_guard", None)
-                if guard is not None:
-                    guard._public_keys = dict(self._receipt_public_keys)
+        # Preserve direct attribute references for local mode and unit-test introspection.
+        self.ledger_path = self._local_tenant.ledger_path
+        self.block_store_path = self._local_tenant.block_store_path
+        self.journal_path = self._local_tenant.journal_path
+        self.checkpoint_path = self._local_tenant.checkpoint_path
+        self._ledger = self._local_tenant.ledger
+        self._block_store = self._local_tenant.block_store
+        self._journal = self._local_tenant.journal
+        self._prior_auth_gate = self._local_tenant.prior_auth_gate
+        self._allocation_gate = self._local_tenant.allocation_gate
+        self._phi_gate = self._local_tenant.phi_gate
+
+    def _tenant_dir_for(self, user_digest: str) -> Path:
+        if user_digest == LOCAL_USER_DIGEST:
+            return self.data_dir
+        if not _TENANT_DIGEST_RE.fullmatch(user_digest):
+            raise ValueError("Invalid tenant identifier.")
+        tenants_root = ensure_private_dir(self.data_dir / "tenants")
+        return tenants_root / user_digest[:32]
+
+    def _get_tenant(self, user_digest: str, *, create: bool = True) -> _TenantStores | None:
+        key = user_digest or LOCAL_USER_DIGEST
+        if key == LOCAL_USER_DIGEST:
+            return self._local_tenant
+        if not _TENANT_DIGEST_RE.fullmatch(key):
+            raise ValueError("Invalid tenant identifier.")
+        tenant_key = key[:32]
+        with self._tenants_lock:
+            cached = self._tenants.get(tenant_key)
+            if cached is not None:
+                self._tenants.move_to_end(tenant_key)
+                return cached
+            tenant_dir = self.data_dir / "tenants" / tenant_key
+            if not create:
+                if not tenant_dir.exists():
+                    return None
+                reject_symlink_path(tenant_dir, check_sidecars=False)
+            tenant_dir = self._tenant_dir_for(key)
+            stores = _TenantStores(
+                root_dir=tenant_dir,
+                mode=self.mode,
+                client=self._client,
+                keyring=self.keyring,
+                receipt_public_keys=self._receipt_public_keys,
+                clock=self._clock,
+            )
+            self._tenants[tenant_key] = stores
+            self._evict_tenants_locked()
+            return stores
+
+    def _evict_tenants_locked(self) -> None:
+        while len(self._tenants) > MAX_TENANT_CACHE_SIZE:
+            evicted = False
+            for old_key, old_stores in list(self._tenants.items()):
+                if old_stores.gate_lock.acquire(blocking=False):
+                    try:
+                        del self._tenants[old_key]
+                        old_stores.ledger.close()
+                        old_stores.block_store.close()
+                        old_stores.tighten_files()
+                    finally:
+                        old_stores.gate_lock.release()
+                    evicted = True
+                    break
+            if not evicted:
+                break
 
     def close(self) -> None:
-        self._ledger.close()
-        self._block_store.close()
+        with self._tenants_lock:
+            tenants = list(self._tenants.values())
+            self._tenants.clear()
+        for stores in tenants:
+            stores.close()
+        self._local_tenant.close()
         self._usage.close()
 
     def public_scenarios(self) -> list[dict[str, Any]]:
@@ -732,24 +1267,39 @@ class OpsWorkbenchService:
         phi_fields_requested: Sequence[str] = (),
         known_names: Sequence[str] = (),
     ) -> PhiFirewallResult:
-        """Hard pre-cloud HIPAA Safe Harbor 18-identifier screen (< 1 ms, zero raw PHI returned)."""
+        """Hard pre-cloud HIPAA Safe Harbor 18-identifier screen (zero raw PHI returned)."""
         started = time.perf_counter()
-        names = tuple(n.strip() for n in known_names if isinstance(n, str) and n.strip())
+        names = tuple(
+            _normalize_for_phi_scan(n).strip()
+            for n in known_names
+            if isinstance(n, str) and _normalize_for_phi_scan(n).strip()
+        )
+        known_patterns = _compile_known_name_patterns(names)
         findings: list[dict[str, str | None]] = []
         categories: set[str] = set()
 
-        scan_target: Any = {"document": text, **(dict(fields) if fields else {})} if fields else text
-        if scan_target:
-            scan = scan_safe_harbor_phi(scan_target, known_names=names)
-            categories.update(scan.categories)
-            for item in scan.findings:
-                findings.append(
-                    {
-                        "category": item.category,
-                        "source": item.source,
-                        "field_path": item.field_path,
-                    }
-                )
+        # Scan text and fields strictly separately so fields["document"] can never shadow text.
+        if text:
+            _scan_text_hardened(
+                text,
+                field_path=None,
+                known_names=names,
+                known_patterns=known_patterns,
+                findings=findings,
+                categories=categories,
+            )
+
+        if fields:
+            validate_fields_bounds(fields, max_depth=MAX_FIELDS_DEPTH, max_nodes=MAX_FIELDS_NODES)
+            _scan_fields_hardened(
+                fields,
+                path="",
+                depth=0,
+                known_names=names,
+                known_patterns=known_patterns,
+                findings=findings,
+                categories=categories,
+            )
 
         if phi_fields_requested:
             field_scan = scan_phi_field_names(phi_fields_requested)
@@ -758,7 +1308,7 @@ class OpsWorkbenchService:
                 rec = {
                     "category": item.category,
                     "source": item.source,
-                    "field_path": item.field_path,
+                    "field_path": _sanitize_field_path(item.field_path),
                 }
                 if rec not in findings:
                     findings.append(rec)
@@ -816,21 +1366,23 @@ class OpsWorkbenchService:
             "non_diagnostic_notice": NON_DIAGNOSTIC_NOTICE,
         }
 
-    def _run_gate_once(self, gate: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def _run_gate_once_locked(
+        self,
+        tenant: _TenantStores,
+        gate: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
         self._client.clear()
         if gate == "prior_auth":
-            decision = self._prior_auth_gate.submit(payload)
+            decision = tenant.prior_auth_gate.submit(payload)
         elif gate == "allocation":
-            decision = self._allocation_gate.submit(payload)
+            decision = tenant.allocation_gate.submit(payload)
         elif gate == "phi_integrity":
-            decision = self._phi_gate.submit(payload)
+            decision = tenant.phi_gate.submit(payload)
         else:
-            raise ValueError(f"Unsupported gate: {gate}")
+            raise ValueError("Unsupported gate.")
 
-        ensure_private_file(self.ledger_path)
-        ensure_private_file(self.block_store_path)
-        ensure_private_file(self.journal_path)
-
+        tenant.tighten_files()
         verdict = _classify_verdict(decision.status, decision.findings)
         certificate, policy_anchors = _extract_certificate(self._client.last_verdict)
         statutory_anchors = policy_anchors or anchors_for_gate(gate)
@@ -863,10 +1415,11 @@ class OpsWorkbenchService:
         request_id: str,
         has_clinician_attestation: bool = False,
         has_verified_baa: bool = False,
+        known_names: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Build a de-identified gate payload from freeform packet text (already PHI-screened)."""
         doc_sha = hashlib.sha256(document_text.encode("utf-8")).hexdigest()[:12]
-        cleaned = redact_safe_harbor_phi(re.sub(r"\s+", " ", document_text).strip())
+        cleaned = _redact_text_hardened(document_text, known_names=known_names)
         if len(cleaned) > 700:
             cleaned = cleaned[:697].rstrip() + "..."
         safe_summary = cleaned or f"De-identified clinical operations packet (sha256={doc_sha})"
@@ -1045,7 +1598,7 @@ class OpsWorkbenchService:
                 "untrusted_document_scan_status": scan_status,
             }
 
-        raise ValueError(f"Unsupported gate: {gate}")
+        raise ValueError("Unsupported gate.")
 
     def _build_custom_repair_request(self, *, gate: str, request_id: str, repaired: bool) -> dict[str, Any]:
         fallback = {
@@ -1071,26 +1624,29 @@ class OpsWorkbenchService:
         include_repair_trace: bool = False,
         user_digest: str = LOCAL_USER_DIGEST,
     ) -> tuple[int, dict[str, Any]]:
-        """Hard pre-cloud Safe Harbor PHI block -> imported healthcare gate -> optional remediation."""
-        allowed_quota, usage_snap = self._usage.consume_if_available(user_digest=user_digest)
-        if not allowed_quota:
-            return (
-                429,
-                {
-                    "error": "quota_exceeded",
-                    "detail": "Monthly evaluation check limit reached.",
-                    "usage": usage_snap.to_dict(),
-                    "non_diagnostic_notice": NON_DIAGNOSTIC_NOTICE,
-                },
-            )
+        """Validate inputs -> pre-cloud Safe Harbor PHI block (0 credits) -> quota -> tenant gate."""
+        # Step 1: Validate inputs BEFORE deducting any monthly quota credit (404/422 never burn quota).
+        if fields is not None:
+            validate_fields_bounds(fields, max_depth=MAX_FIELDS_DEPTH, max_nodes=MAX_FIELDS_NODES)
+
+        if scenario_id is not None:
+            if scenario_id not in SCENARIO_INDEX:
+                raise KeyError("Unknown scenario_id.")
+            resolved_gate = SCENARIO_INDEX[scenario_id].gate
+            analyzed_text = SCENARIO_INDEX[scenario_id].sample_text
+            raw_text_to_screen = document_text or analyzed_text
+        else:
+            if gate not in ("prior_auth", "allocation", "phi_integrity"):
+                raise ValueError("gate must be 'prior_auth', 'allocation', or 'phi_integrity'")
+            analyzed_text = (document_text or "").strip()
+            if not analyzed_text:
+                raise ValueError("document_text is required when scenario_id is omitted")
+            resolved_gate = gate
+            raw_text_to_screen = document_text or ""
 
         request_id = f"req_{uuid.uuid4().hex[:14]}"
 
-        # Hard pre-cloud Safe Harbor 18-identifier PHI firewall runs BEFORE any gate or cloud call.
-        raw_text_to_screen = document_text or ""
-        if scenario_id and scenario_id in SCENARIO_INDEX and not raw_text_to_screen:
-            raw_text_to_screen = SCENARIO_INDEX[scenario_id].sample_text
-
+        # Step 2: Hard pre-cloud Safe Harbor 18-ID PHI firewall runs BEFORE quota deduction & cloud calls.
         phi_firewall = self.run_local_phi_firewall(
             text=raw_text_to_screen,
             fields=fields,
@@ -1098,54 +1654,57 @@ class OpsWorkbenchService:
             known_names=known_names,
         )
         if phi_firewall.blocked:
+            tenant = self._get_tenant(user_digest, create=True)
+            assert tenant is not None
             digest_material = f"{request_id}:{len(raw_text_to_screen)}:{','.join(phi_firewall.categories)}"
             payload_hash = hashlib.sha256(
                 (raw_text_to_screen + digest_material).encode("utf-8")
             ).hexdigest()
-            self._block_store.record(
-                BlockObservation(
-                    bundle_id=HEALTHCARE_BUNDLE_ID,
-                    tool_name=DATA_EXCHANGE_TOOL,
-                    layer=1,
-                    evaluated_text=(
-                        "pre_cloud_safe_harbor_phi_block "
-                        f"categories={','.join(phi_firewall.categories)}"
-                    ),
-                    verdict="BLOCK",
-                    steering=(
-                        "Remove all 18 HIPAA Safe Harbor direct identifiers before submitting "
-                        "on the Evaluation tier."
-                    ),
-                    statutory_anchors=tuple(PHI_INTEGRITY_ANCHORS),
-                    finding="SAFE_HARBOR_PHI_DETECTED",
+            safe_journal_paths = [
+                str(f["field_path"])
+                for f in phi_firewall.findings
+                if f.get("field_path") and "[redacted-field]" not in str(f["field_path"])
+            ]
+            with tenant.gate_lock:
+                tenant.block_store.record(
+                    BlockObservation(
+                        bundle_id=HEALTHCARE_BUNDLE_ID,
+                        tool_name=DATA_EXCHANGE_TOOL,
+                        layer=1,
+                        evaluated_text=(
+                            "pre_cloud_safe_harbor_phi_block "
+                            f"categories={','.join(phi_firewall.categories)}"
+                        ),
+                        verdict="BLOCK",
+                        steering=(
+                            "Remove all 18 HIPAA Safe Harbor direct identifiers before submitting "
+                            "on the Evaluation tier."
+                        ),
+                        statutory_anchors=tuple(PHI_INTEGRITY_ANCHORS),
+                        finding="SAFE_HARBOR_PHI_DETECTED",
+                    )
                 )
-            )
-            journal_entry = self._journal.append(
-                {
-                    "event": "decision",
-                    "component": "pre_cloud_phi_firewall",
-                    "outcome": "BLOCKED_LOCAL",
-                    "layer": 1,
-                    "request_id": request_id,
-                    "findings": ["SAFE_HARBOR_PHI_DETECTED"],
-                    "receipt_id": None,
-                    "payload_hash": payload_hash,
-                    "subject": {
-                        "detected_phi_categories": list(phi_firewall.categories),
-                        "field_paths": [
-                            str(f["field_path"])
-                            for f in phi_firewall.findings
-                            if f.get("field_path")
-                        ],
-                    },
-                }
-            )
-            ensure_private_file(self.block_store_path)
-            ensure_private_file(self.journal_path)
+                journal_entry = tenant.journal.append(
+                    {
+                        "event": "decision",
+                        "component": "pre_cloud_phi_firewall",
+                        "outcome": "BLOCKED_LOCAL",
+                        "layer": 1,
+                        "request_id": request_id,
+                        "findings": ["SAFE_HARBOR_PHI_DETECTED"],
+                        "receipt_id": None,
+                        "payload_hash": payload_hash,
+                        "subject": {
+                            "detected_phi_categories": list(phi_firewall.categories),
+                            "field_paths": list(dict.fromkeys(safe_journal_paths)),
+                        },
+                    }
+                )
+                tenant.tighten_files()
             self._usage.record_receipt_meta(
                 request_id=request_id,
                 user_digest=user_digest,
-                gate=gate or "phi_integrity",
+                gate=resolved_gate,
                 scenario_id=scenario_id,
                 mode=self.mode,
                 verdict="BLOCK",
@@ -1156,10 +1715,11 @@ class OpsWorkbenchService:
                 statutory_anchors=PHI_INTEGRITY_ANCHORS,
                 receipt=None,
             )
+            usage_snap = self._usage.get_usage(user_digest=user_digest)
             issues = _build_practitioner_issues(
                 phi_firewall=phi_firewall,
                 text="",
-                gate=gate or "phi_integrity",
+                gate=resolved_gate,
             )
             stamp = (
                 f"[ChronoMirror Ops | status={VERDICT_LABELS['BLOCK']} | "
@@ -1169,7 +1729,7 @@ class OpsWorkbenchService:
                 200,
                 {
                     "request_id": request_id,
-                    "gate": gate or "phi_integrity",
+                    "gate": resolved_gate,
                     "scenario_id": scenario_id,
                     "mode": self.mode,
                     "verdict": "BLOCK",
@@ -1199,32 +1759,43 @@ class OpsWorkbenchService:
                 },
             )
 
-        if scenario_id:
-            if scenario_id not in SCENARIO_INDEX:
-                raise KeyError(f"Unknown scenario_id: {scenario_id}")
+        # Step 3: Deduct 1 monthly evaluation credit ONLY after validation and clean PHI screening.
+        allowed_quota, usage_snap = self._usage.consume_if_available(user_digest=user_digest)
+        if not allowed_quota:
+            return (
+                429,
+                {
+                    "error": "quota_exceeded",
+                    "detail": "Monthly evaluation check limit reached.",
+                    "usage": usage_snap.to_dict(),
+                    "non_diagnostic_notice": NON_DIAGNOSTIC_NOTICE,
+                },
+            )
+
+        if scenario_id is not None:
             gate_name, gate_payload = build_scenario_request(
                 scenario_id,
                 self.keyring,
                 request_id=request_id,
                 repaired=False,
             )
-            analyzed_text = SCENARIO_INDEX[scenario_id].sample_text
         else:
-            if gate not in ("prior_auth", "allocation", "phi_integrity"):
-                raise ValueError("gate must be 'prior_auth', 'allocation', or 'phi_integrity'")
-            analyzed_text = (document_text or "").strip()
-            if not analyzed_text:
-                raise ValueError("document_text is required when scenario_id is omitted")
-            gate_name = gate
+            gate_name = resolved_gate
             gate_payload = self._build_custom_request(
                 gate=gate_name,
                 document_text=analyzed_text,
                 request_id=request_id,
                 has_clinician_attestation=has_clinician_attestation,
                 has_verified_baa=has_verified_baa,
+                known_names=known_names,
             )
 
-        result = self._run_gate_once(gate_name, gate_payload)
+        tenant = self._get_tenant(user_digest, create=True)
+        assert tenant is not None
+
+        with tenant.gate_lock:
+            result = self._run_gate_once_locked(tenant, gate_name, gate_payload)
+
         self._usage.record_receipt_meta(
             request_id=result["request_id"],
             user_digest=user_digest,
@@ -1261,19 +1832,21 @@ class OpsWorkbenchService:
             state_hash = hashlib.sha256(f"{gate_name}:{request_id}".encode("utf-8")).hexdigest()
             module = _RepairDomainModule(
                 self,
+                tenant=tenant,
                 gate=gate_name,
                 scenario_id=harness_scenario,
                 state_hash=state_hash,
                 user_digest=user_digest,
             )
-            with self._harness_lock:
-                checkpoints = SqliteCheckpointStore(self.checkpoint_path)
+            with tenant.gate_lock:
+                reject_symlink_path(tenant.checkpoint_path, check_sidecars=True)
+                checkpoints = SqliteCheckpointStore(tenant.checkpoint_path)
                 try:
                     harness = BrainHarness(
                         llm=_ScriptedRepairLlm(gate=gate_name, can_repair=can_repair),
                         module=module,
                         gateway=_RepairExecutionGateway(),
-                        memory=FoundryMemoryPort(self._block_store),
+                        memory=FoundryMemoryPort(tenant.block_store),
                         checkpoints=checkpoints,
                         max_turns=4,
                         max_repair_loops=2,
@@ -1286,7 +1859,7 @@ class OpsWorkbenchService:
                     )
                 finally:
                     checkpoints.close()
-                    ensure_private_file(self.checkpoint_path)
+                    ensure_private_file(tenant.checkpoint_path)
             repair_trace = {
                 "run_id": outcome.run_id,
                 "status": outcome.status,
@@ -1343,9 +1916,28 @@ class OpsWorkbenchService:
 
     # 3. GET /api/audit
     def audit(self, *, user_digest: str = LOCAL_USER_DIGEST) -> dict[str, Any]:
-        """Return verified SHA-256 DecisionJournal entries and offline receipt verification status."""
-        count, head_hash = self._journal.head()
-        verification = verify_journal(self.journal_path) if self.journal_path.exists() else None
+        """Return per-tenant verified SHA-256 DecisionJournal entries and offline receipt parity."""
+        tenant = self._get_tenant(user_digest, create=False)
+        if tenant is None:
+            return {
+                "vertical": "healthcare_ops",
+                "mode": self.mode,
+                "chain": {
+                    "valid": True,
+                    "entry_count": 0,
+                    "head_hash": GENESIS_HASH,
+                    "problems": [],
+                    "verified_receipts": 0,
+                },
+                "entries": [],
+                "non_diagnostic_notice": NON_DIAGNOSTIC_NOTICE,
+            }
+
+        with tenant.gate_lock:
+            count, head_hash = tenant.journal.head()
+            verification = verify_journal(tenant.journal_path) if tenant.journal_path.exists() else None
+            raw_entries = list(tenant.journal.entries())
+
         chain_valid = bool(verification.ok) if verification is not None else True
         chain_problems = [verification.problem] if (verification is not None and verification.problem) else []
 
@@ -1357,7 +1949,7 @@ class OpsWorkbenchService:
 
         entries_out: list[dict[str, Any]] = []
         verified_receipt_ids: set[str] = set()
-        for entry in self._journal.entries():
+        for entry in raw_entries:
             req_id = entry.get("request_id")
             meta = receipt_records.get(str(req_id)) if req_id else None
             if scoped and meta is None:
@@ -1368,6 +1960,8 @@ class OpsWorkbenchService:
 
             if isinstance(receipt_envelope, Mapping) and receipt_envelope.get("canonical_payload"):
                 expected = VERDICT_ALLOW if meta and meta["verdict"] == "ALLOW" else VERDICT_BLOCK
+                entry_payload_hash = entry.get("payload_hash")
+                entry_receipt_id = entry.get("receipt_id")
                 try:
                     keys = public_keys if public_keys is not None else AUDIT_PUBLIC_KEYS
                     signed_payload, problem = _signed_payload(receipt_envelope, keys)
@@ -1377,14 +1971,24 @@ class OpsWorkbenchService:
                     elif signed_payload.get("verdict") != expected:
                         signature_status = "failed"
                         signature_reason = "Signed verdict mismatch"
-                    elif entry.get("payload_hash") and signed_payload.get("payload_hash") != entry.get("payload_hash"):
+                    elif not isinstance(entry_payload_hash, str) or not entry_payload_hash.strip():
+                        signature_status = "failed"
+                        signature_reason = "Journal entry missing payload_hash"
+                    elif signed_payload.get("payload_hash") != entry_payload_hash:
                         signature_status = "failed"
                         signature_reason = "Signed payload_hash mismatch with journal entry"
+                    elif not isinstance(entry_receipt_id, str) or not entry_receipt_id.strip():
+                        signature_status = "failed"
+                        signature_reason = "Journal entry missing receipt_id"
+                    elif signed_payload.get("id") != entry_receipt_id or receipt_envelope.get("id") != entry_receipt_id:
+                        signature_status = "failed"
+                        signature_reason = "Signed receipt_id mismatch with journal entry"
+                    elif signed_payload.get("kid") != receipt_envelope.get("kid"):
+                        signature_status = "failed"
+                        signature_reason = "Signed kid mismatch with receipt envelope"
                     else:
                         signature_status = "verified"
-                        rid = str(entry.get("receipt_id") or receipt_envelope.get("id") or req_id or "")
-                        if rid:
-                            verified_receipt_ids.add(rid)
+                        verified_receipt_ids.add(entry_receipt_id)
                 except Exception as exc:  # noqa: BLE001
                     signature_status = "failed"
                     signature_reason = str(exc)
@@ -1428,14 +2032,24 @@ class OpsWorkbenchService:
         }
 
     # 4. GET /api/shadow-report
-    def shadow_report(self) -> dict[str, Any]:
-        """Return render_shadow_report() JSON cards with practitioner labels and zero raw PHI."""
-        report = render_shadow_report(
-            self._block_store,
-            journal=self._journal,
-            title="ChronoMirror Ops compliance summary",
-            now=self._clock(),
-        )
+    def shadow_report(self, *, user_digest: str = LOCAL_USER_DIGEST) -> dict[str, Any]:
+        """Return per-tenant render_shadow_report() JSON cards with zero cross-tenant or PHI leakage."""
+        tenant = self._get_tenant(user_digest, create=False)
+        if tenant is None:
+            report = render_shadow_report(
+                _EmptyBlockStore(),
+                journal=MemoryDecisionJournal(clock=self._clock),
+                title="ChronoMirror Ops compliance summary",
+                now=self._clock(),
+            )
+        else:
+            with tenant.gate_lock:
+                report = render_shadow_report(
+                    tenant.block_store,
+                    journal=tenant.journal,
+                    title="ChronoMirror Ops compliance summary",
+                    now=self._clock(),
+                )
         raw_cards = list(report.data.get("top_findings", []))
         cards = [
             {

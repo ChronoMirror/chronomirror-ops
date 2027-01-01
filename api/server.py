@@ -6,16 +6,17 @@ Zero .env auto-loading: reads all secrets and hosted configuration strictly from
 from __future__ import annotations
 
 import argparse
-import html as html_escape
+import json
 import os
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from api import __version__
@@ -46,15 +47,139 @@ DEFAULT_DATA_DIR = REPO_ROOT / "out" / "workbench_state"
 DEFAULT_HOSTED_IP_RPM = 60
 DEFAULT_HOSTED_USER_RPM = 30
 
+_SAFE_VALIDATION_LOC_KEYS: frozenset[str] = frozenset(
+    {
+        "body",
+        "query",
+        "path",
+        "text",
+        "fields",
+        "phi_fields_requested",
+        "known_names",
+        "gate",
+        "scenario_id",
+        "document_text",
+        "has_clinician_attestation",
+        "has_verified_baa",
+        "include_repair_trace",
+    }
+)
+
+_AUTH_DIALOG_SCRIPT = """(function () {
+  var cfgEl = document.getElementById("auth-dialog-config");
+  var cfg = {};
+  if (cfgEl && cfgEl.textContent) {
+    try {
+      cfg = JSON.parse(cfgEl.textContent);
+    } catch (_err) {
+      cfg = {};
+    }
+  }
+  var PUBLISHABLE_KEY = typeof cfg.publishableKey === "string" ? cfg.publishableKey : "";
+  var FRONTEND_API = typeof cfg.frontendApiUrl === "string" ? cfg.frontendApiUrl.replace(/\\/+$/, "") : "";
+  var statusEl = document.getElementById("auth-status");
+  var mountEl = document.getElementById("clerk-mount");
+  var delivered = false;
+
+  function setStatus(text) {
+    if (statusEl) statusEl.textContent = text;
+  }
+
+  function deliverToken(jwt) {
+    if (delivered) return;
+    if (!jwt || typeof jwt !== "string") {
+      setStatus("Sign-in did not return a session credential. Please retry.");
+      return;
+    }
+    delivered = true;
+    if (window.opener && typeof window.opener.postMessage === "function") {
+      window.opener.postMessage({ type: "chronomirror_auth_token", token: jwt }, window.location.origin);
+      setStatus("Signed in. Returning to ChronoMirror Ops...");
+      window.setTimeout(function () { window.close(); }, 200);
+      return;
+    }
+    setStatus("Signed in cleanly. Return to the ChronoMirror Ops window.");
+  }
+
+  function loadScript(src, attrs, onLoad, onError) {
+    var script = document.createElement("script");
+    script.async = true;
+    script.crossOrigin = "anonymous";
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        script.setAttribute(k, attrs[k]);
+      });
+    }
+    script.src = src;
+    script.onload = onLoad;
+    script.onerror = onError;
+    document.head.appendChild(script);
+  }
+
+  function bootClerkCore3() {
+    if (!window.Clerk) {
+      setStatus("Identity script loaded without Clerk runtime.");
+      return;
+    }
+    var uiCtor = window.__internal_ClerkUICtor;
+    var loadOpts = uiCtor ? { ui: { ClerkUI: uiCtor } } : {};
+    window.Clerk.load(loadOpts).then(function () {
+      if (window.Clerk.session) {
+        setStatus("Active session found. Completing sign-in...");
+        window.Clerk.session.getToken().then(deliverToken);
+        return;
+      }
+      setStatus("Sign in with your ChronoMirror Ops account below.");
+      window.Clerk.mountSignIn(mountEl, {
+        routing: "virtual",
+        fallbackRedirectUrl: window.location.href,
+      });
+      window.Clerk.addListener(function (state) {
+        if (!delivered && state && state.session) {
+          state.session.getToken().then(deliverToken);
+        }
+      });
+    }).catch(function () {
+      setStatus("Unable to initialize sign-in right now. Please try again.");
+    });
+  }
+
+  if (!PUBLISHABLE_KEY || !FRONTEND_API) {
+    setStatus("Hosted sign-in is not configured on this instance yet.");
+    return;
+  }
+
+  var uiSrc = FRONTEND_API + "/npm/@clerk/ui@1/dist/ui.browser.js";
+  var jsSrc = FRONTEND_API + "/npm/@clerk/clerk-js@6/dist/clerk.browser.js";
+  var onLoadError = function () {
+    setStatus("Unable to load the sign-in service. Check network connectivity.");
+  };
+  loadScript(uiSrc, null, function () {
+    loadScript(
+      jsSrc,
+      { "data-clerk-publishable-key": PUBLISHABLE_KEY },
+      bootClerkCore3,
+      onLoadError
+    );
+  }, onLoadError);
+})();
+"""
+
 
 def _render_auth_dialog_html(
     *,
     clerk_publishable_key: str,
     clerk_frontend_api_url: str,
 ) -> str:
-    """Render light-mode first-party Clerk Core 3 sign-in dialog popup for hosted fallback."""
-    pk_js = html_escape.escape(clerk_publishable_key, quote=True)
-    fapi_js = html_escape.escape(clerk_frontend_api_url.rstrip("/"), quote=True)
+    """Render light-mode first-party Clerk Core 3 sign-in dialog without inline executable JS."""
+    config_json = json.dumps(
+        {
+            "publishableKey": clerk_publishable_key,
+            "frontendApiUrl": clerk_frontend_api_url.rstrip("/"),
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).replace("</", "<\\/")
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -112,23 +237,10 @@ def _render_auth_dialog_html(
       font-size: 12.5px;
       margin-bottom: 14px;
     }}
-    .btn {{
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 100%;
-      padding: 10px 14px;
-      border-radius: 8px;
-      border: 1px solid #0f4c5c;
-      background: #0f4c5c;
-      color: #ffffff;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-    }}
-    .btn:disabled {{ opacity: 0.6; cursor: not-allowed; }}
     #clerk-mount {{ margin-top: 12px; }}
   </style>
+  <script id="auth-dialog-config" type="application/json">{config_json}</script>
+  <script src="/auth/dialog.js" defer></script>
 </head>
 <body>
   <main class="dialog-card" data-testid="auth-dialog-card">
@@ -144,116 +256,30 @@ def _render_auth_dialog_html(
       Initializing secure sign-in...
     </div>
     <div id="clerk-mount"></div>
-    <button id="complete-btn" type="button" class="btn" style="display:none;" data-testid="auth-dialog-complete">
-      Continue to ChronoMirror Ops
-    </button>
   </main>
-
-  <script>
-    (function () {{
-      var PUBLISHABLE_KEY = "{pk_js}";
-      var FRONTEND_API = "{fapi_js}";
-      var statusEl = document.getElementById("auth-status");
-      var mountEl = document.getElementById("clerk-mount");
-      var completeBtn = document.getElementById("complete-btn");
-      var delivered = false;
-
-      function setStatus(text) {{
-        if (statusEl) statusEl.textContent = text;
-      }}
-
-      function deliverToken(jwt) {{
-        if (delivered) return;
-        if (!jwt || typeof jwt !== "string") {{
-          setStatus("Sign-in did not return a session credential. Please retry.");
-          return;
-        }}
-        delivered = true;
-        if (window.opener && typeof window.opener.postMessage === "function") {{
-          window.opener.postMessage({{ type: "chronomirror_auth_token", token: jwt }}, window.location.origin);
-          setStatus("Signed in. Returning to ChronoMirror Ops...");
-          window.setTimeout(function () {{ window.close(); }}, 200);
-          return;
-        }}
-        setStatus("Signed in cleanly. Return to the ChronoMirror Ops window.");
-      }}
-
-      window.__deliverHostedToken = deliverToken;
-
-      function loadScript(src, attrs, onLoad, onError) {{
-        var script = document.createElement("script");
-        script.async = true;
-        script.crossOrigin = "anonymous";
-        if (attrs) {{
-          Object.keys(attrs).forEach(function (k) {{
-            script.setAttribute(k, attrs[k]);
-          }});
-        }}
-        script.src = src;
-        script.onload = onLoad;
-        script.onerror = onError;
-        document.head.appendChild(script);
-      }}
-
-      function bootClerkCore3() {{
-        if (!window.Clerk) {{
-          setStatus("Identity script loaded without Clerk runtime.");
-          return;
-        }}
-        var uiCtor = window.__internal_ClerkUICtor;
-        var loadOpts = uiCtor ? {{ ui: {{ ClerkUI: uiCtor }} }} : {{}};
-        window.Clerk.load(loadOpts).then(function () {{
-          if (window.Clerk.session) {{
-            setStatus("Active session found. Completing sign-in...");
-            window.Clerk.session.getToken().then(deliverToken);
-            return;
-          }}
-          setStatus("Sign in with your ChronoMirror Ops account below.");
-          window.Clerk.mountSignIn(mountEl, {{
-            routing: "virtual",
-            fallbackRedirectUrl: window.location.href,
-          }});
-          window.Clerk.addListener(function (state) {{
-            if (!delivered && state && state.session) {{
-              state.session.getToken().then(deliverToken);
-            }}
-          }});
-        }}).catch(function () {{
-          setStatus("Unable to initialize sign-in right now. Please try again.");
-        }});
-      }}
-
-      if (typeof window.__HOSTED_DIALOG_TEST_TOKEN__ === "string" && window.__HOSTED_DIALOG_TEST_TOKEN__) {{
-        setStatus("Ready to complete sign-in.");
-        completeBtn.style.display = "inline-flex";
-        completeBtn.onclick = function () {{
-          deliverToken(window.__HOSTED_DIALOG_TEST_TOKEN__);
-        }};
-        return;
-      }}
-
-      if (!PUBLISHABLE_KEY || !FRONTEND_API) {{
-        setStatus("Hosted sign-in is not configured on this instance yet.");
-        return;
-      }}
-
-      var uiSrc = FRONTEND_API + "/npm/@clerk/ui@1/dist/ui.browser.js";
-      var jsSrc = FRONTEND_API + "/npm/@clerk/clerk-js@6/dist/clerk.browser.js";
-      var onLoadError = function () {{
-        setStatus("Unable to load the sign-in service. Check network connectivity.");
-      }};
-      loadScript(uiSrc, null, function () {{
-        loadScript(
-          jsSrc,
-          {{ "data-clerk-publishable-key": PUBLISHABLE_KEY }},
-          bootClerkCore3,
-          onLoadError
-        );
-      }}, onLoadError);
-    }})();
-  </script>
 </body>
 </html>"""
+
+
+def _sanitize_validation_errors(exc: RequestValidationError) -> list[dict[str, Any]]:
+    """Return schema error metadata while stripping raw input payloads and arbitrary extra keys."""
+    sanitized: list[dict[str, Any]] = []
+    for err in exc.errors():
+        safe_loc: list[str | int] = []
+        for item in err.get("loc", ()):
+            if isinstance(item, int):
+                safe_loc.append(item)
+            else:
+                text = str(item)
+                safe_loc.append(text if text in _SAFE_VALIDATION_LOC_KEYS else "[redacted-key]")
+        sanitized.append(
+            {
+                "loc": safe_loc,
+                "type": str(err.get("type", "value_error")),
+                "msg": str(err.get("msg", "Invalid request field.")),
+            }
+        )
+    return sanitized
 
 
 def create_app(
@@ -320,7 +346,7 @@ def create_app(
     else:
         token = session_token or generate_session_token()
         allowed_hosts = allowed_hosts_for(host, port, extra_allowed_hosts)
-        allowed_origins = allowed_origins_for(host, port, extra_allowed_origins)
+        allowed_origins = allowed_origins_for(host, port, extra_origins=extra_allowed_origins)
         frame_ancestors = list(extra_frame_ancestors)
         https_proxy_required = False
 
@@ -340,6 +366,17 @@ def create_app(
     app.state.service = service
     app.state.session_token = token
     app.state.deployment_mode = deployment_mode
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "validation_error",
+                "detail": "Request payload failed schema validation.",
+                "errors": _sanitize_validation_errors(exc),
+            },
+        )
 
     app.include_router(build_workbench_router(service))
 
@@ -376,6 +413,13 @@ def create_app(
                 clerk_publishable_key=resolved_pk,
                 clerk_frontend_api_url=resolved_fapi,
             )
+        )
+
+    @app.get("/auth/dialog.js")
+    def serve_auth_dialog_script() -> Response:
+        return Response(
+            content=_AUTH_DIALOG_SCRIPT,
+            media_type="application/javascript; charset=utf-8",
         )
 
     @app.get("/chronomirror-mark.svg")
@@ -481,6 +525,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Additional Origin allowlist entry (for local hosted smoke checks).",
     )
     parser.add_argument(
+        "--allow-insecure-http-test",
+        action="store_true",
+        help="Test-only opt-out disabling X-Forwarded-Proto: https requirement in hosted mode.",
+    )
+    parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
@@ -518,6 +567,7 @@ def main(argv: list[str] | None = None) -> None:
         port=bind_port,
         public_origin=args.public_origin,
         data_dir=args.data_dir,
+        require_https_proxy=False if args.allow_insecure_http_test else None,
         extra_allowed_hosts=args.allow_host,
         extra_allowed_origins=args.allow_origin,
         extra_frame_ancestors=args.allow_frame_ancestor,

@@ -56,7 +56,9 @@ function loadScriptOnce(
       reject(new Error("Browser document is required for sign-in."));
       return;
     }
-    const existing = document.querySelector<HTMLScriptElement>(`script[src="${src}"]`);
+    const existing = Array.from(document.querySelectorAll<HTMLScriptElement>("script[src]")).find(
+      (el) => el.getAttribute("src") === src,
+    );
     if (existing) {
       if (existing.dataset.loaded === "true") {
         resolve();
@@ -417,7 +419,7 @@ export function signInWithHostedDialog(timeoutMs = 120000): Promise<string> {
     };
 
     const onMessage = (event: MessageEvent) => {
-      if (event.origin !== origin) {
+      if (event.origin !== origin || event.source !== popup) {
         return;
       }
       const token = parseTokenPayload(event.data);

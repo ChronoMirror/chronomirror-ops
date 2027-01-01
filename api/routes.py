@@ -6,10 +6,24 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from api.engine import OpsWorkbenchService
+from api.engine import MAX_FIELDS_DEPTH, MAX_FIELDS_NODES, OpsWorkbenchService, validate_fields_bounds
 from api.usage_store import LOCAL_USER_DIGEST
+
+
+def _validate_fields_payload(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    validate_fields_bounds(value, max_depth=MAX_FIELDS_DEPTH, max_nodes=MAX_FIELDS_NODES)
+    return value
+
+
+def _validate_short_string_list(values: list[str], *, max_item_len: int = 128) -> list[str]:
+    for item in values:
+        if len(item) > max_item_len:
+            raise ValueError(f"List items must be at most {max_item_len} characters.")
+    return values
 
 
 class PrecheckRequest(BaseModel):
@@ -20,6 +34,16 @@ class PrecheckRequest(BaseModel):
     phi_fields_requested: list[str] = Field(default_factory=list, max_length=64)
     known_names: list[str] = Field(default_factory=list, max_length=32)
     gate: Literal["prior_auth", "allocation", "phi_integrity"] | None = None
+
+    @field_validator("fields")
+    @classmethod
+    def _check_fields(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _validate_fields_payload(value)
+
+    @field_validator("phi_fields_requested", "known_names")
+    @classmethod
+    def _check_string_lists(cls, value: list[str]) -> list[str]:
+        return _validate_short_string_list(value)
 
 
 class EvaluateRequest(BaseModel):
@@ -34,6 +58,16 @@ class EvaluateRequest(BaseModel):
     has_clinician_attestation: bool = False
     has_verified_baa: bool = False
     include_repair_trace: bool = False
+
+    @field_validator("fields")
+    @classmethod
+    def _check_fields(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _validate_fields_payload(value)
+
+    @field_validator("phi_fields_requested", "known_names")
+    @classmethod
+    def _check_string_lists(cls, value: list[str]) -> list[str]:
+        return _validate_short_string_list(value)
 
 
 def _request_user_digest(request: Request) -> str:
@@ -71,8 +105,8 @@ def build_workbench_router(service: OpsWorkbenchService) -> APIRouter:
                 include_repair_trace=body.include_repair_trace,
                 user_digest=user_digest,
             )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Unknown scenario_id.") from None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         return JSONResponse(status_code=status_code, content=payload)
@@ -82,8 +116,8 @@ def build_workbench_router(service: OpsWorkbenchService) -> APIRouter:
         return service.audit(user_digest=_request_user_digest(request))
 
     @router.get("/shadow-report")
-    def get_shadow_report() -> dict[str, Any]:
-        return service.shadow_report()
+    def get_shadow_report(request: Request) -> dict[str, Any]:
+        return service.shadow_report(user_digest=_request_user_digest(request))
 
     @router.get("/usage")
     def get_usage(request: Request) -> dict[str, Any]:

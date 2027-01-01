@@ -5,7 +5,7 @@ description = "Non-diagnostic healthcare operations and regulatory compliance wo
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "ramen-foundry==0.8.2",
+    "ramen-foundry>=0.8.4,<0.9",
     "ramen-ai-core==0.3.6",
     "fastapi>=0.115.0",
     "uvicorn>=0.32.0",

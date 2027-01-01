@@ -59,8 +59,11 @@ def test_health_brand_mark_and_boot_payload(tmp_path: Path) -> None:
 
         index = client.get("/", headers={"Host": "127.0.0.1:8791"})
         assert index.status_code == 200
-        assert "window.__WORKBENCH_BOOT__=" in index.text
+        assert '<script id="workbench-boot" type="application/json">' in index.text
         assert NON_DIAGNOSTIC_NOTICE in index.text
+        csp = index.headers.get("content-security-policy", "")
+        script_src = next((part.strip() for part in csp.split(";") if part.strip().startswith("script-src")), "")
+        assert "'unsafe-inline'" not in script_src
     finally:
         app.state.service.close()
 
@@ -274,7 +277,7 @@ def test_monthly_utc_quota_boundary_and_contact_cta(
 def test_negative_receipt_mismatch_action_hash_substitution_halts_before_side_effect(
     tmp_path: Path,
 ) -> None:
-    """Negative test verifying ramen-foundry==0.8.2 BrainHarness rejects substituted receipt action_hash."""
+    """Negative test verifying ramen-foundry==0.8.4 BrainHarness rejects substituted receipt action_hash."""
     executed_calls: list[str] = []
 
     class _TamperedReceiptModule:

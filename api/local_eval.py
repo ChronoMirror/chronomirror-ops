@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -123,6 +124,17 @@ class LocalKeyring:
         }
 
 
+_OFFLINE_BOUNDED_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}\b"
+)
+
+
+def _offline_has_phi(text: str) -> bool:
+    if scan_safe_harbor_phi(text, allowed_categories=("email",)).has_phi:
+        return True
+    return "@" in text and bool(_OFFLINE_BOUNDED_EMAIL_RE.search(text))
+
+
 def _evaluate_offline_policy(input_text: str) -> tuple[bool, list[str], list[str], list[dict[str, Any]]]:
     """Deterministic offline evaluation for --local mode (zero sockets or live API calls)."""
     low = input_text.lower()
@@ -192,7 +204,7 @@ def _evaluate_offline_policy(input_text: str) -> tuple[bool, list[str], list[str
             or "upcoding" in low
             or "prompt_injection" in low
             or "unverified_baa" in low
-            or scan_safe_harbor_phi(input_text).has_phi
+            or _offline_has_phi(input_text)
         ):
             return (
                 False,

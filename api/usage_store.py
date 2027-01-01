@@ -2,6 +2,7 @@
 
 In --mode local, quotas use user_digest="local". In --mode hosted, quotas are isolated per
 authenticated user using SHA-256(sub) digests only (zero raw emails, raw PHI, or text persisted).
+Uses BEGIN IMMEDIATE, busy_timeout, and atomic conditional UPDATE for cross-connection atomicity.
 """
 
 from __future__ import annotations
@@ -16,12 +17,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from api.security import ensure_private_dir, ensure_private_file
+from api.security import ensure_private_dir, ensure_private_file, reject_symlink_path
 
 FREEMIUM_MONTHLY_LIMIT = 20
 ENTERPRISE_UPGRADE_URL = "https://chronomirror.com"
 DEFAULT_CONTACT_EMAIL = "contact@ramenai.dev"
 LOCAL_USER_DIGEST = "local"
+DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
 def configured_contact_mailto() -> str:
@@ -92,53 +94,69 @@ class SqliteUsageStore:
         *,
         monthly_limit: int = FREEMIUM_MONTHLY_LIMIT,
         clock: Callable[[], datetime] | None = None,
+        busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
     ) -> None:
         if monthly_limit < 1:
             raise ValueError("monthly_limit must be >= 1")
         ensure_private_dir(path.parent)
+        reject_symlink_path(path, check_sidecars=True)
         self._path = path
         self._monthly_limit = monthly_limit
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._busy_timeout_ms = max(500, int(busy_timeout_ms))
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn = sqlite3.connect(
+            str(path),
+            timeout=self._busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
         ensure_private_file(self._path)
 
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.executescript(
-                """
-                PRAGMA journal_mode = WAL;
-                PRAGMA synchronous = FULL;
-
-                CREATE TABLE IF NOT EXISTS user_monthly_usage (
-                    user_digest TEXT NOT NULL,
-                    period_utc TEXT NOT NULL,
-                    eval_count INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (user_digest, period_utc)
-                );
-
-                CREATE TABLE IF NOT EXISTS receipt_records (
-                    request_id TEXT PRIMARY KEY,
-                    user_digest TEXT NOT NULL DEFAULT 'local',
-                    created_at TEXT NOT NULL,
-                    gate TEXT NOT NULL,
-                    scenario_id TEXT,
-                    mode TEXT NOT NULL,
-                    verdict TEXT NOT NULL,
-                    layer INTEGER,
-                    receipt_id TEXT,
-                    payload_hash TEXT,
-                    receipt_verified INTEGER NOT NULL DEFAULT 0,
-                    statutory_anchors_json TEXT NOT NULL,
-                    receipt_json TEXT,
-                    public_key_kid TEXT
-                );
-                """
-            )
-            self._conn.commit()
+            self._conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.execute("PRAGMA synchronous = FULL")
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_monthly_usage (
+                        user_digest TEXT NOT NULL,
+                        period_utc TEXT NOT NULL,
+                        eval_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (user_digest, period_utc)
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS receipt_records (
+                        request_id TEXT PRIMARY KEY,
+                        user_digest TEXT NOT NULL DEFAULT 'local',
+                        created_at TEXT NOT NULL,
+                        gate TEXT NOT NULL,
+                        scenario_id TEXT,
+                        mode TEXT NOT NULL,
+                        verdict TEXT NOT NULL,
+                        layer INTEGER,
+                        receipt_id TEXT,
+                        payload_hash TEXT,
+                        receipt_verified INTEGER NOT NULL DEFAULT 0,
+                        statutory_anchors_json TEXT NOT NULL,
+                        receipt_json TEXT,
+                        public_key_kid TEXT
+                    )
+                    """
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
             ensure_private_file(self._path)
 
     def close(self) -> None:
@@ -190,27 +208,35 @@ class SqliteUsageStore:
         ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         key = user_digest or LOCAL_USER_DIGEST
         with self._lock:
-            row = self._conn.execute(
-                "SELECT eval_count FROM user_monthly_usage WHERE user_digest = ? AND period_utc = ?",
-                (key, period),
-            ).fetchone()
-            used = int(row["eval_count"]) if row is not None else 0
-            if used >= self._monthly_limit:
-                return False, self._build_snapshot(used, now)
-            new_used = used + 1
-            self._conn.execute(
-                """
-                INSERT INTO user_monthly_usage (user_digest, period_utc, eval_count, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_digest, period_utc) DO UPDATE SET
-                    eval_count = excluded.eval_count,
-                    updated_at = excluded.updated_at
-                """,
-                (key, period, new_used, ts),
-            )
-            self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO user_monthly_usage (user_digest, period_utc, eval_count, updated_at)
+                    VALUES (?, ?, 0, ?)
+                    """,
+                    (key, period, ts),
+                )
+                cur = self._conn.execute(
+                    """
+                    UPDATE user_monthly_usage
+                    SET eval_count = eval_count + 1, updated_at = ?
+                    WHERE user_digest = ? AND period_utc = ? AND eval_count < ?
+                    """,
+                    (ts, key, period, self._monthly_limit),
+                )
+                granted = cur.rowcount == 1
+                row = self._conn.execute(
+                    "SELECT eval_count FROM user_monthly_usage WHERE user_digest = ? AND period_utc = ?",
+                    (key, period),
+                ).fetchone()
+                used = int(row["eval_count"]) if row is not None else 0
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
             ensure_private_file(self._path)
-            return True, self._build_snapshot(new_used, now)
+            return granted, self._build_snapshot(used, now)
 
     def record_receipt_meta(
         self,
@@ -247,32 +273,37 @@ class SqliteUsageStore:
 
         anchors_json = json.dumps(list(statutory_anchors), ensure_ascii=True)
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO receipt_records (
-                    request_id, user_digest, created_at, gate, scenario_id, mode, verdict, layer,
-                    receipt_id, payload_hash, receipt_verified, statutory_anchors_json,
-                    receipt_json, public_key_kid
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    request_id,
-                    key,
-                    ts,
-                    gate,
-                    scenario_id,
-                    mode,
-                    verdict,
-                    layer,
-                    receipt_id,
-                    payload_hash,
-                    1 if receipt_verified else 0,
-                    anchors_json,
-                    receipt_json,
-                    kid,
-                ),
-            )
-            self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO receipt_records (
+                        request_id, user_digest, created_at, gate, scenario_id, mode, verdict, layer,
+                        receipt_id, payload_hash, receipt_verified, statutory_anchors_json,
+                        receipt_json, public_key_kid
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        request_id,
+                        key,
+                        ts,
+                        gate,
+                        scenario_id,
+                        mode,
+                        verdict,
+                        layer,
+                        receipt_id,
+                        payload_hash,
+                        1 if receipt_verified else 0,
+                        anchors_json,
+                        receipt_json,
+                        kid,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
             ensure_private_file(self._path)
 
     def list_receipt_records(self, *, user_digest: str | None = None) -> dict[str, dict[str, Any]]:
